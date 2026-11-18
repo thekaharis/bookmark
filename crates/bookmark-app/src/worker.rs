@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bookmark_core::{Doc, Metadata, OutlineItem, PageSize, RenderedPage};
+use bookmark_core::{Doc, Metadata, OutlineItem, PageSize};
 use eframe::egui;
 
 /// Identifies an open document. Assigned by the UI, one per tab.
@@ -34,7 +34,8 @@ pub struct Job {
 pub enum Event {
     Opened { doc: DocId, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata },
     OpenFailed { doc: DocId, error: String },
-    Rendered { job: Job, page: RenderedPage },
+    /// Ready to upload: built here so the UI thread never touches pixels.
+    Rendered { job: Job, image: egui::ColorImage },
     RenderFailed { job: Job, error: String },
 }
 
@@ -160,7 +161,10 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             Task::Render(job) => {
                 let Some(d) = docs.get(&job.doc) else { continue };
                 match d.render(job.page, job.scale) {
-                    Ok(page) => Event::Rendered { job, page },
+                    Ok(r) => {
+                        let size = [r.width as usize, r.height as usize];
+                        Event::Rendered { job, image: egui::ColorImage::from_rgba_premultiplied(size, &r.rgba) }
+                    }
                     Err(e) => Event::RenderFailed { job, error: format!("{e:#}") },
                 }
             }

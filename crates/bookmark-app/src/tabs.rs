@@ -8,14 +8,23 @@ use bookmark_core::{Metadata, OutlineItem, PageSize};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon};
+use crate::recent::{Markers, Pos};
 use crate::theme::{self, Palette};
-use crate::widgets::icon_button;
+use crate::keys::{Cmd, hint};
+use crate::widgets::cmd_button;
 use crate::worker::DocId;
 
-pub const GAP: f32 = 16.0;
-pub const MARGIN: f32 = 28.0;
-pub const MIN_ZOOM: f32 = 0.1;
-pub const MAX_ZOOM: f32 = 8.0;
+/// Space between pages, and around the whole stack of pages.
+const GAP: f32 = 16.0;
+const MARGIN: f32 = 28.0;
+/// A jump puts the target this far below the top of the view, so it isn't flush.
+const JUMP_INSET: f32 = MARGIN - 8.0;
+/// Horizontal room left around the page in fit-width mode.
+const SIDE_MARGIN: f32 = 44.0;
+/// Fit-width never zooms past this; wide windows get a centred column instead of giant text.
+const MAX_FIT_ZOOM: f32 = 1.5;
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 8.0;
 
 /// A loaded document's static data plus its page layout.
 pub struct OpenDoc {
@@ -24,6 +33,9 @@ pub struct OpenDoc {
     /// Parent index of each outline item, and whether it has children.
     pub parent: Vec<Option<usize>>,
     pub has_children: Vec<bool>,
+    /// Lowercased titles, so filtering the outline doesn't allocate per keystroke and row.
+    pub titles_lower: Vec<String>,
+    pub max_width: f32,
     pub meta: Metadata,
     /// Top of each page in content coordinates at `layout_zoom`.
     pub tops: Vec<f32>,
@@ -46,7 +58,9 @@ impl OpenDoc {
             }
             stack.push(i);
         }
-        Self { sizes, outline, parent, has_children, meta, tops: Vec::new(), content: Vec2::ZERO, layout_zoom: 0.0 }
+        let titles_lower = outline.iter().map(|o| o.title.to_lowercase()).collect();
+        let max_width = sizes.iter().map(|s| s.width).fold(0.0, f32::max);
+        Self { sizes, outline, parent, has_children, titles_lower, max_width, meta, tops: Vec::new(), content: Vec2::ZERO, layout_zoom: 0.0 }
     }
 
     pub fn relayout(&mut self, zoom: f32) {
@@ -60,10 +74,6 @@ impl OpenDoc {
         }
         self.content = vec2(w + 2.0 * MARGIN, y - GAP + MARGIN + 56.0); // room for the floating pill
         self.layout_zoom = zoom;
-    }
-
-    pub fn max_page_width(&self) -> f32 {
-        self.sizes.iter().map(|s| s.width).fold(0.0, f32::max)
     }
 
     /// Index of the page under content-space y.
@@ -97,6 +107,8 @@ pub struct Tab {
     pub fit_width: bool,
     pub scroll: Vec2,
     pub pending_scroll: Option<Vec2>,
+    /// Largest valid scroll offset, as of last frame (content minus viewport).
+    pub max_scroll: Vec2,
     pub current_page: usize,
     pub page_input: String,
     /// Pages MuPDF failed to render; not retried, so one bad page can't loop.
@@ -106,6 +118,13 @@ pub struct Tab {
     pub expanded: HashSet<usize>,
     pub last_active: Option<usize>,
     pub tree_scroll_to: bool,
+
+    /// WordStar place markers 0–9 (^K n sets, ^Q n jumps).
+    pub markers: Markers,
+    /// Positions before big jumps, for ^Q P.
+    pub back: Vec<Pos>,
+    /// A jump waiting for the page layout (resolved by the canvas before scrolling).
+    pub pending_jump: Option<(usize, Option<f32>)>,
 }
 
 impl Tab {
@@ -118,6 +137,7 @@ impl Tab {
             fit_width: true,
             scroll: Vec2::ZERO,
             pending_scroll: None,
+            max_scroll: Vec2::ZERO,
             current_page: 0,
             page_input: String::new(),
             failed_pages: HashSet::new(),
@@ -125,6 +145,9 @@ impl Tab {
             expanded: HashSet::new(),
             last_active: None,
             tree_scroll_to: false,
+            markers: [None; 10],
+            back: Vec::new(),
+            pending_jump: None,
         }
     }
 
@@ -143,18 +166,43 @@ impl Tab {
         self.doc().map(|d| d.sizes.len())
     }
 
+    /// Scroll so `page` (plus `top_pt` points into it) is at the top of the view.
+    /// Applied by the canvas once the layout for the current zoom exists.
     pub fn jump_to(&mut self, page: usize, top_pt: Option<f32>) {
-        let zoom = self.zoom;
-        let Some(doc) = self.doc() else { return };
-        if doc.layout_zoom != zoom || doc.tops.is_empty() {
-            return; // layout not ready yet
+        self.pending_jump = Some((page, top_pt));
+    }
+
+    /// Prepare for drawing on a canvas `width` points wide: apply fit-width
+    /// zoom, lay out the pages, and turn a pending jump into a scroll offset.
+    pub fn layout(&mut self, width: f32) {
+        let DocState::Ready(doc) = &mut self.state else { return };
+        if self.fit_width {
+            let z = ((width - 2.0 * SIDE_MARGIN) / doc.max_width).clamp(MIN_ZOOM, MAX_FIT_ZOOM);
+            if (z - self.zoom).abs() > 1e-3 {
+                self.pending_scroll.get_or_insert(vec2(0.0, self.scroll.y * z / self.zoom));
+                self.zoom = z;
+            }
         }
-        let page = page.min(doc.sizes.len().saturating_sub(1));
-        let y = doc.tops[page] + top_pt.unwrap_or(0.0) * zoom - MARGIN + 8.0;
-        self.pending_scroll = Some(vec2(self.scroll.x, y.max(0.0)));
+        if doc.layout_zoom != self.zoom {
+            doc.relayout(self.zoom);
+        }
+        if let Some((page, top)) = self.pending_jump.take()
+            && let Some(last) = doc.sizes.len().checked_sub(1)
+        {
+            let page = page.min(last);
+            let y = doc.tops[page] + top.unwrap_or(0.0) * self.zoom - JUMP_INSET;
+            // Clamp only once the content size is known (max_scroll is zero before the first frame).
+            let y = if self.max_scroll.y > 0.0 { y.clamp(0.0, self.max_scroll.y) } else { y.max(0.0) };
+            self.pending_scroll = Some(vec2(self.scroll.x, y));
+        }
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, viewport_h: f32) {
+        self.set_zoom(self.zoom * factor, viewport_h);
     }
 
     pub fn set_zoom(&mut self, z: f32, viewport_h: f32) {
+        self.fit_width = false;
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
         if (z - self.zoom).abs() < f32::EPSILON {
             return;
@@ -164,6 +212,81 @@ impl Tab {
         let centre = self.scroll.y + viewport_h / 2.0;
         self.pending_scroll = Some(vec2(self.scroll.x * ratio, (centre * ratio - viewport_h / 2.0).max(0.0)));
         self.zoom = z;
+    }
+
+    /// Current position: the page at the top of the viewport and the offset into it, in points.
+    pub fn position(&self) -> Option<Pos> {
+        let doc = self.doc()?;
+        if doc.tops.is_empty() {
+            return None;
+        }
+        let y = self.scroll.y + JUMP_INSET;
+        let page = doc.page_at(y);
+        Some((page, ((y - doc.tops[page]) / self.zoom).max(0.0)))
+    }
+
+    /// Record the current position so ^Q P can return to it.
+    pub fn remember(&mut self) {
+        if let Some(pos) = self.position()
+            && self.back.last().is_none_or(|&(p, o)| p != pos.0 || (o - pos.1).abs() > 2.0)
+        {
+            self.back.push(pos);
+            if self.back.len() > 64 {
+                self.back.remove(0);
+            }
+        }
+    }
+
+    /// Jump that the user would want to undo with ^Q P.
+    pub fn leap_to(&mut self, page: usize, top_pt: Option<f32>) {
+        self.remember();
+        self.jump_to(page, top_pt);
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        match self.back.pop() {
+            Some((page, off)) => {
+                self.jump_to(page, Some(off));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Scroll relative to the current position, staying inside the content.
+    /// A request that wouldn't move anything (e.g. scrolling sideways when the
+    /// page already fits the window) does nothing at all.
+    pub fn scroll_by(&mut self, dx: f32, dy: f32) {
+        let base = self.pending_scroll.unwrap_or(self.scroll);
+        let target = self.clamp_scroll(base + vec2(dx, dy));
+        if target != base {
+            self.pending_scroll = Some(target);
+        }
+    }
+
+    pub fn clamp_scroll(&self, v: Vec2) -> Vec2 {
+        vec2(v.x.clamp(0.0, self.max_scroll.x), v.y.clamp(0.0, self.max_scroll.y))
+    }
+
+    /// Next/previous outline entry relative to the reading position.
+    /// `chapters`: only top-level entries.
+    pub fn section_target(&self, forward: bool, chapters: bool) -> Option<(usize, Option<f32>)> {
+        let doc = self.doc()?;
+        let (page, off) = self.position()?;
+        // Order positions as page + fraction of a (huge) page, so one number compares both.
+        let key = |p: usize, top: f32| p as f64 * 100_000.0 + top as f64;
+        let here = key(page, off);
+        let targets = doc
+            .outline
+            .iter()
+            .filter(|o| !chapters || o.depth == 0)
+            .filter_map(|o| Some((key(o.page?, o.top.unwrap_or(0.0)), (o.page?, o.top))));
+        let best = if forward {
+            targets.filter(|(k, _)| *k > here + 4.0).min_by(|a, b| a.0.total_cmp(&b.0))
+        } else {
+            targets.filter(|(k, _)| *k < here - 4.0).max_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        best.map(|(_, target)| target)
     }
 
     /// The outline entry for the section being read.
@@ -200,7 +323,7 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
         ui.painter().text(head.left_center() + vec2(14.0 + w, 0.0), Align2::LEFT_CENTER, tabs.len().to_string(), theme::mono(10.5), p.faint);
     }
     let plus = Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), vec2(26.0, 26.0));
-    if ui.scope_builder(egui::UiBuilder::new().max_rect(plus), |ui| icon_button(ui, Icon::Plus, "Open…  ⌘O")).inner.clicked() {
+    if ui.scope_builder(egui::UiBuilder::new().max_rect(plus), |ui| cmd_button(ui, Icon::Plus, "Open…", Cmd::Open, false)).inner.clicked() {
         action = Some(TabAction::Open);
     }
     ui.add_space(6.0);
@@ -229,7 +352,8 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
 
             // Close button: visible on hover and on the active tab.
             let close_rect = Rect::from_center_size(pos2(rect.max.x - 18.0, rect.center().y), vec2(22.0, 22.0));
-            let close = ui.interact(close_rect, id.with("close"), Sense::click()).on_hover_text("Close  ⌘W");
+            let close = ui.interact(close_rect, id.with("close"), Sense::click());
+            let close = if close.hovered() { close.on_hover_text(format!("Close  {}", hint(Cmd::CloseTab))) } else { close };
             let show_close = resp.hovered() || close.hovered() || is_active;
 
             if close.clicked() || resp.middle_clicked() {
@@ -284,11 +408,13 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
                 icons::paint(painter, Icon::Close, icons::square(close_rect.center(), 12.0), c);
             }
 
-            let tip = match &tab.state {
-                DocState::Failed(e) => format!("{}\n\n{e}", tab.path.display()),
-                _ => tab.path.display().to_string(),
-            };
-            resp.on_hover_text_at_pointer(tip);
+            if resp.hovered() {
+                let tip = match &tab.state {
+                    DocState::Failed(e) => format!("{}\n\n{e}", tab.path.display()),
+                    _ => tab.path.display().to_string(),
+                };
+                resp.on_hover_text_at_pointer(tip);
+            }
         }
     });
 
@@ -307,4 +433,75 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
         }
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bookmark_core::{Metadata, OutlineItem, PageSize};
+
+    fn item(title: &str, depth: usize, page: usize) -> OutlineItem {
+        OutlineItem { title: title.into(), depth, page: Some(page), top: None, uri: None }
+    }
+
+    /// A 20-page document: chapters on pages 0, 10; sections on 3, 6, 13.
+    fn tab_at(page: usize) -> Tab {
+        let sizes = vec![PageSize { width: 600.0, height: 800.0 }; 20];
+        let outline = vec![item("Ch 1", 0, 0), item("1.1", 1, 3), item("1.2", 1, 6), item("Ch 2", 0, 10), item("2.1", 1, 13)];
+        let mut doc = OpenDoc::new(sizes, outline, Metadata::default());
+        doc.relayout(1.0);
+        let mut t = Tab::new(1, "x.pdf".into());
+        t.scroll = vec2(0.0, doc.tops[page] - JUMP_INSET);
+        t.state = DocState::Ready(doc);
+        t
+    }
+
+    #[test]
+    fn position_round_trips() {
+        assert_eq!(tab_at(7).position().unwrap().0, 7);
+    }
+
+    #[test]
+    fn sections_and_chapters() {
+        let t = tab_at(7);
+        assert_eq!(t.section_target(true, false), Some((10, None)));
+        assert_eq!(t.section_target(false, false), Some((6, None)));
+        assert_eq!(t.section_target(true, true), Some((10, None)));
+        assert_eq!(t.section_target(false, true), Some((0, None)));
+        assert_eq!(tab_at(13).section_target(true, false), None, "nothing after the last section");
+    }
+
+    #[test]
+    fn back_returns_to_where_you_were() {
+        let mut t = tab_at(4);
+        t.leap_to(15, None);
+        assert_eq!(t.pending_jump, Some((15, None)));
+        assert!(t.go_back());
+        assert_eq!(t.pending_jump.map(|j| j.0), Some(4));
+        assert!(!t.go_back());
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn sideways_scroll_is_a_no_op_when_the_page_fits() {
+        let mut t = Tab::new(1, "x.pdf".into());
+        t.max_scroll = vec2(0.0, 5000.0); // zoomed out: no horizontal room
+        t.scroll_by(96.0, 0.0);
+        assert_eq!(t.pending_scroll, None, "^D must not request any scroll");
+        t.scroll_by(-96.0, 0.0);
+        assert_eq!(t.pending_scroll, None, "^S at the left edge neither");
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_edges() {
+        let mut t = Tab::new(1, "x.pdf".into());
+        t.max_scroll = vec2(200.0, 1000.0);
+        t.scroll = vec2(150.0, 980.0);
+        t.scroll_by(96.0, 48.0);
+        assert_eq!(t.pending_scroll, Some(vec2(200.0, 1000.0)));
+    }
 }

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Sense, Stroke, TextEdit, vec2};
+use eframe::egui::{self, Align, CornerRadius, Frame, Id, Layout, Margin, RichText, Sense, Stroke, TextEdit, vec2};
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
@@ -39,15 +39,8 @@ fn spawn_op(ctx: &egui::Context, tx: &Sender<String>, f: impl FnOnce() -> anyhow
 /// Returns true if the dialog should close.
 fn modal(ctx: &egui::Context, id: &str, title: &str, subtitle: &str, width: f32, body: impl FnOnce(&mut egui::Ui, &Palette) -> bool) -> bool {
     let p = theme::palette(ctx);
-    let frame = Frame::new()
-        .fill(p.pane)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: p.shadow });
-    let backdrop = if p.dark { Color32::from_black_alpha(120) } else { Color32::from_black_alpha(40) };
-
-    let resp = egui::Modal::new(Id::unique(id)).frame(frame).backdrop_color(backdrop).show(ctx, |ui| {
+    let modal = egui::Modal::new(Id::unique(id)).frame(widgets::modal_frame(&p, 18)).backdrop_color(widgets::backdrop(&p));
+    let resp = modal.show(ctx, |ui| {
         ui.set_width(width);
         let mut close = false;
         ui.horizontal(|ui| {

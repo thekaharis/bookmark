@@ -2,6 +2,8 @@
 
 mod devshot;
 mod icons;
+mod keys;
+mod recent;
 mod tabs;
 mod theme;
 mod tools;

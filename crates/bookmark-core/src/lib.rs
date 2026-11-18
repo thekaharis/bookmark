@@ -13,7 +13,7 @@ mod cache;
 mod doc;
 pub mod ops;
 
-pub use cache::{set_thread_cache_limit, DEFAULT_CACHE_BYTES};
+pub use cache::{DEFAULT_CACHE_BYTES, set_thread_cache_limit};
 
 pub use doc::{Doc, Metadata, OutlineItem, PageSize, RenderedPage};
 pub use ops::{merge, parse_ranges, split, PageRanges};

@@ -1,8 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use mupdf::pdf::PdfDocument;
-use mupdf::{Colorspace, DestinationKind, Matrix, MetadataName};
+use mupdf::{Colorspace, DestinationKind, Device, Matrix, MetadataName, Pixmap};
 
 /// Page dimensions in PDF points (1/72 inch), rotation already applied.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,6 +24,7 @@ pub struct Metadata {
     pub format: String,
     pub encryption: String,
     pub page_count: usize,
+    pub file_size: u64,
     pub has_form: bool,
 }
 
@@ -41,31 +42,26 @@ pub struct OutlineItem {
     pub uri: Option<String>,
 }
 
-/// A rendered page as tightly packed RGB bytes (3 bytes per pixel, no row padding).
-/// RGB rather than RGBA keeps the CPU-side buffer 25% smaller; it only lives
-/// until it is uploaded to the GPU.
+/// A rendered page: opaque, premultiplied RGBA, tightly packed (`width * 4` bytes per row).
+/// That is exactly what the GPU wants, so the UI uploads it without converting.
 pub struct RenderedPage {
-    pub page: usize,
     pub width: u32,
     pub height: u32,
-    pub rgb: Vec<u8>,
+    pub rgba: Vec<u8>,
 }
 
 pub struct Doc {
     inner: PdfDocument,
-    path: PathBuf,
+    file_size: u64,
 }
 
 impl Doc {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
         let s = path.to_str().context("path is not valid UTF-8")?;
         let inner = PdfDocument::open(s).with_context(|| format!("opening {}", path.display()))?;
-        Ok(Self { inner, path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        Ok(Self { inner, file_size })
     }
 
     pub fn page_count(&self) -> Result<usize> {
@@ -73,15 +69,15 @@ impl Doc {
     }
 
     /// Sizes of all pages. Loading a page only parses its dictionary, not its
-    /// content stream, so this stays cheap even for long documents.
+    /// content stream. (Reading the boxes from the page tree by hand was
+    /// measured to be slower: MuPDF's own path is ~2× faster on 4,000+ pages.)
     pub fn page_sizes(&self) -> Result<Vec<PageSize>> {
-        let n = self.inner.page_count()?;
-        let mut out = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            let b = self.inner.load_page(i)?.bounds()?;
-            out.push(PageSize { width: b.width(), height: b.height() });
-        }
-        Ok(out)
+        (0..self.inner.page_count()?)
+            .map(|i| {
+                let b = self.inner.load_page(i)?.bounds()?;
+                Ok(PageSize { width: b.width(), height: b.height() })
+            })
+            .collect()
     }
 
     pub fn metadata(&self) -> Result<Metadata> {
@@ -98,6 +94,7 @@ impl Doc {
             format: m(MetadataName::Format),
             encryption: m(MetadataName::Encryption),
             page_count: self.page_count()?,
+            file_size: self.file_size,
             has_form: self.inner.has_acro_form().unwrap_or(false),
         })
     }
@@ -105,23 +102,13 @@ impl Doc {
     pub fn outline(&self) -> Result<Vec<OutlineItem>> {
         fn walk(items: &[mupdf::Outline], depth: usize, out: &mut Vec<OutlineItem>) {
             for o in items {
-                let (page, top) = match &o.dest {
-                    Some(d) => {
-                        let top = match d.kind {
-                            DestinationKind::XYZ { top, .. } | DestinationKind::FitH { top } => top,
-                            _ => None,
-                        };
-                        (Some(d.loc.page_number as usize), top)
-                    }
-                    None => (None, None),
-                };
-                out.push(OutlineItem {
-                    title: o.title.trim().to_owned(),
-                    depth,
-                    page,
-                    top,
-                    uri: o.uri.clone().filter(|_| page.is_none()),
+                let page = o.dest.map(|d| d.loc.page_number as usize);
+                let top = o.dest.and_then(|d| match d.kind {
+                    DestinationKind::XYZ { top, .. } | DestinationKind::FitH { top } => top,
+                    _ => None,
                 });
+                let uri = o.uri.clone().filter(|_| page.is_none());
+                out.push(OutlineItem { title: o.title.trim().to_owned(), depth, page, top, uri });
                 walk(&o.down, depth + 1, out);
             }
         }
@@ -130,29 +117,26 @@ impl Doc {
         Ok(out)
     }
 
-    /// Render one page at `scale` pixels per PDF point (1.0 = 72 dpi).
-    /// Annotations and form widgets are included.
+    /// Render one page at `scale` pixels per PDF point (1.0 = 72 dpi), on
+    /// white, including annotations and form widgets.
     pub fn render(&self, page: usize, scale: f32) -> Result<RenderedPage> {
-        let p = self.inner.load_page(page as i32)?;
+        let page = self.inner.load_page(page as i32)?;
         let ctm = Matrix::new_scale(scale, scale);
-        let pix = p.to_pixmap(&ctm, &Colorspace::device_rgb(), false, true)?;
+        // Same steps as MuPDF's own fz_new_pixmap_from_page, but into an RGBA
+        // pixmap so no RGB→RGBA conversion is needed afterwards.
+        let mut pix = Pixmap::new_with_rect(&Colorspace::device_rgb(), page.bounds()?.transform(&ctm).round(), true)?;
+        pix.clear_with(255)?;
+        page.run(&Device::from_pixmap(&pix)?, &ctm)?; // the device is closed when dropped here
 
-        let (w, h) = (pix.width(), pix.height());
-        let n = pix.n() as usize; // 3 for RGB without alpha
+        let (width, height) = (pix.width(), pix.height());
+        let row = width as usize * 4;
         let stride = pix.stride() as usize;
-        let row = w as usize * n;
         let samples = pix.samples();
-
-        // Copy out (dropping any row padding) so the MuPDF pixmap can be freed now.
-        let rgb = if stride == row {
-            samples[..row * h as usize].to_vec()
+        let rgba = if stride == row {
+            samples[..row * height as usize].to_vec()
         } else {
-            let mut v = Vec::with_capacity(row * h as usize);
-            for y in 0..h as usize {
-                v.extend_from_slice(&samples[y * stride..y * stride + row]);
-            }
-            v
+            samples.chunks(stride).flat_map(|r| &r[..row]).copied().collect()
         };
-        Ok(RenderedPage { page, width: w, height: h, rgb })
+        Ok(RenderedPage { width, height, rgba })
     }
 }

@@ -1,11 +1,12 @@
 //! `bm` — headless companion to the Bookmark viewer. Handy for scripting and
 //! for testing the core engine without the GUI.
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
-use bookmark_core::{merge, parse_ranges, split, Doc};
+use anyhow::{Result, bail};
+use bookmark_core::{DEFAULT_CACHE_BYTES, Doc, merge, parse_ranges, split};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -51,16 +52,25 @@ enum Cmd {
         file: PathBuf,
         #[arg(short, long, default_value_t = 2.0)]
         scale: f32,
-        /// MuPDF resource cache size in MB (0 = MuPDF default of 256 MB).
-        #[arg(short, long, default_value_t = 64)]
+        /// MuPDF resource cache in MB, as the viewer uses (0 = MuPDF's default, 256 MB).
+        #[arg(short, long, default_value_t = DEFAULT_CACHE_BYTES >> 20)]
         cache_mb: usize,
     },
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    match run(Cli::parse().cmd, &mut io::stdout().lock()) {
+        // `bm toc big.pdf | head` closes the pipe early; that's not an error.
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
+        other => other,
+    }
+}
+
+fn run(cmd: Cmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
         Cmd::Info { file } => {
             let m = Doc::open(&file)?.metadata()?;
+            let size = format!("{:.1} MB", m.file_size as f64 / 1e6);
             let rows = [
                 ("Title", m.title.as_str()),
                 ("Author", &m.author),
@@ -72,33 +82,33 @@ fn main() -> Result<()> {
                 ("Modified", &m.mod_date),
                 ("Format", &m.format),
                 ("Encryption", &m.encryption),
+                ("Size", &size),
+                ("Pages", &m.page_count.to_string()),
+                ("Form", if m.has_form { "yes" } else { "no" }),
             ];
             for (k, v) in rows.iter().filter(|(_, v)| !v.is_empty()) {
-                println!("{k:<11} {v}");
+                writeln!(out, "{k:<11} {v}")?;
             }
-            println!("{:<11} {}", "Pages", m.page_count);
-            println!("{:<11} {}", "Form", if m.has_form { "yes" } else { "no" });
         }
         Cmd::Toc { file } => {
             let toc = Doc::open(&file)?.outline()?;
             if toc.is_empty() {
-                println!("(no outline)");
+                writeln!(out, "(no outline)")?;
             }
             for item in toc {
                 let target = item.page.map(|p| format!("p.{}", p + 1)).or(item.uri).unwrap_or_default();
-                println!("{}{}  {}", "  ".repeat(item.depth), item.title, target);
+                writeln!(out, "{}{}  {target}", "  ".repeat(item.depth), item.title)?;
             }
         }
         Cmd::Merge { output, inputs } => {
             let n = merge(&inputs, &output)?;
-            println!("wrote {} ({n} pages)", output.display());
+            writeln!(out, "wrote {} ({n} pages)", output.display())?;
         }
         Cmd::Split { file, ranges, out_dir } => {
-            let count = Doc::open(&file)?.page_count()?;
-            let groups = parse_ranges(&ranges, count)?;
+            let groups = parse_ranges(&ranges, Doc::open(&file)?.page_count()?)?;
             std::fs::create_dir_all(&out_dir)?;
             for p in split(&file, &groups, &out_dir)? {
-                println!("wrote {}", p.display());
+                writeln!(out, "wrote {}", p.display())?;
             }
         }
         Cmd::Render { file, page, scale, output } => {
@@ -107,9 +117,9 @@ fn main() -> Result<()> {
             let r = doc.render(page.saturating_sub(1), scale)?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
             let mut ppm = format!("P6\n{} {}\n255\n", r.width, r.height).into_bytes();
-            ppm.extend_from_slice(&r.rgb);
+            ppm.extend(r.rgba.as_chunks::<4>().0.iter().flat_map(|px| &px[..3])); // PPM has no alpha
             std::fs::write(&output, ppm)?;
-            println!("rendered {}x{} in {ms:.1} ms -> {}", r.width, r.height, output.display());
+            writeln!(out, "rendered {}x{} in {ms:.1} ms -> {}", r.width, r.height, output.display())?;
         }
         Cmd::Bench { file, scale, cache_mb } => {
             if cache_mb > 0 {
@@ -117,23 +127,31 @@ fn main() -> Result<()> {
             }
             let t0 = Instant::now();
             let doc = Doc::open(&file)?;
-            let sizes = doc.page_sizes()?;
+            let pages = doc.page_sizes()?.len();
             let open_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let mut times = Vec::with_capacity(sizes.len());
-            for i in 0..sizes.len() {
-                let t = Instant::now();
-                let r = doc.render(i, scale)?;
-                times.push(t.elapsed().as_secs_f64() * 1e3);
-                drop(r);
+            if pages == 0 {
+                bail!("{} has no pages", file.display());
             }
-            times.sort_by(|a, b| a.total_cmp(b));
+            let mut times: Vec<f64> = (0..pages)
+                .map(|i| {
+                    let t = Instant::now();
+                    doc.render(i, scale).map(|_| t.elapsed().as_secs_f64() * 1e3)
+                })
+                .collect::<Result<_>>()?;
+            times.sort_by(f64::total_cmp);
             let sum: f64 = times.iter().sum();
-            let pct = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
-            println!("pages        {}", times.len());
-            println!("open+sizes   {open_ms:.1} ms");
-            println!("render total {sum:.0} ms  (scale {scale})");
-            println!("per page     mean {:.1}  p50 {:.1}  p95 {:.1}  max {:.1} ms",
-                sum / times.len() as f64, pct(0.5), pct(0.95), pct(1.0));
+            let pct = |q: f64| times[((pages - 1) as f64 * q) as usize];
+            writeln!(out, "pages        {pages}")?;
+            writeln!(out, "open+sizes   {open_ms:.1} ms")?;
+            writeln!(out, "render total {sum:.0} ms  (scale {scale}, cache {cache_mb} MB)")?;
+            writeln!(
+                out,
+                "per page     mean {:.1}  p50 {:.1}  p95 {:.1}  max {:.1} ms",
+                sum / pages as f64,
+                pct(0.5),
+                pct(0.95),
+                pct(1.0)
+            )?;
         }
     }
     Ok(())

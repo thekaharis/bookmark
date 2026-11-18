@@ -4,7 +4,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -24,6 +24,7 @@ pub enum Icon {
     Theme,
     Close,
     Document,
+    Keyboard,
 }
 
 pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
@@ -36,11 +37,11 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
 
     match icon {
         Icon::Sidebar => {
-            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, egui_inside());
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, StrokeKind::Middle);
             line(&[at(6.0, 3.0), at(6.0, 13.0)]);
         }
         Icon::SidebarRight => {
-            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, egui_inside());
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, StrokeKind::Middle);
             line(&[at(10.0, 3.0), at(10.0, 13.0)]);
         }
         Icon::ChevronLeft => {
@@ -79,13 +80,13 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
         }
         Icon::Merge => {
             // two stacked sheets
-            p.rect_stroke(Rect::from_min_max(at(5.0, 2.0), at(13.0, 11.0)), 1.5 * u, stroke, egui_inside());
+            p.rect_stroke(Rect::from_min_max(at(5.0, 2.0), at(13.0, 11.0)), 1.5 * u, stroke, StrokeKind::Middle);
             line(&[at(3.0, 5.0), at(3.0, 14.0), at(10.0, 14.0)]);
         }
         Icon::Split => {
             // a sheet cut in two
-            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(7.0, 13.0)), 1.5 * u, stroke, egui_inside());
-            p.rect_stroke(Rect::from_min_max(at(9.0, 3.0), at(14.0, 13.0)), 1.5 * u, stroke, egui_inside());
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(7.0, 13.0)), 1.5 * u, stroke, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(9.0, 3.0), at(14.0, 13.0)), 1.5 * u, stroke, StrokeKind::Middle);
         }
         Icon::Theme => {
             // half-filled circle
@@ -104,6 +105,13 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             line(&[at(4.5, 4.5), at(11.5, 11.5)]);
             line(&[at(11.5, 4.5), at(4.5, 11.5)]);
         }
+        Icon::Keyboard => {
+            p.rect_stroke(Rect::from_min_max(at(1.5, 4.0), at(14.5, 12.5)), 2.0 * u, stroke, StrokeKind::Middle);
+            for x in [4.5, 7.0, 9.5, 12.0] {
+                p.circle_filled(at(x, 6.8), 0.7 * u, color);
+            }
+            line(&[at(5.0, 9.8), at(11.0, 9.8)]);
+        }
         Icon::Document => {
             line(&[at(10.0, 1.5), at(3.5, 1.5), at(3.5, 14.5), at(12.5, 14.5), at(12.5, 4.0), at(10.0, 1.5)]);
             line(&[at(10.0, 1.5), at(10.0, 4.0), at(12.5, 4.0)]);
@@ -111,10 +119,6 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             line(&[at(6.0, 10.5), at(10.0, 10.5)]);
         }
     }
-}
-
-fn egui_inside() -> eframe::egui::StrokeKind {
-    eframe::egui::StrokeKind::Middle
 }
 
 /// A small spinner arc, for "opening…" states.

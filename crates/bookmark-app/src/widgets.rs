@@ -6,17 +6,26 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
+use crate::keys::{Cmd, hint};
 use crate::theme::{self, Palette, RADIUS_CTRL};
 
 /// A square, flat icon button: muted at rest, soft fill on hover.
 pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
-    icon_toggle(ui, icon, tip, false)
+    icon_impl(ui, icon, false, || tip.to_owned())
 }
 
-pub fn icon_toggle(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
+/// Icon button for a command; its tooltip lists the command's shortcuts.
+/// `on` draws it pressed (for toggles such as fit width).
+pub fn cmd_button(ui: &mut Ui, icon: Icon, label: &str, cmd: Cmd, on: bool) -> Response {
+    icon_impl(ui, icon, on, || format!("{label}  {}", hint(cmd)))
+}
+
+/// `tip` is only built when the button is hovered, not every frame.
+fn icon_impl(ui: &mut Ui, icon: Icon, on: bool, tip: impl FnOnce() -> String) -> Response {
     let p = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-    let resp = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if resp.hovered() { resp.on_hover_text(tip()) } else { resp };
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
         let bg = if resp.is_pointer_button_down_on() || on {
@@ -181,18 +190,16 @@ impl TreeRow<'_> {
         ui.painter()
             .with_clip_rect(clip)
             .galley(egui::pos2(text_x, rect.center().y - galley.size().y / 2.0), galley.clone(), color);
-        if galley.size().x > clip.width() {
-            // soft fade instead of a hard cut
+        // Truncated: fade out instead of a hard cut, and show the full title on hover.
+        let resp = if galley.size().x > clip.width() {
             let fade = egui::Rect::from_min_max(egui::pos2(right - 18.0, rect.min.y), egui::pos2(right, rect.max.y));
-            fade_right(ui, fade, bg_or(bg, p));
-        }
-
-        (resp.on_hover_text_at_pointer(self.title), chevron)
+            fade_right(ui, fade, if bg == Color32::TRANSPARENT { p.pane } else { bg });
+            resp.on_hover_text_at_pointer(self.title)
+        } else {
+            resp
+        };
+        (resp, chevron)
     }
-}
-
-fn bg_or(bg: Color32, p: Palette) -> Color32 {
-    if bg == Color32::TRANSPARENT { p.pane } else { bg }
 }
 
 /// Soft fade to `to` across `rect`, used to end truncated text gracefully.
@@ -216,6 +223,20 @@ pub fn floating_frame(p: &Palette) -> Frame {
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(6, 4))
         .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: p.shadow })
+}
+
+/// The card behind modal dialogs, and the dimmed backdrop under it.
+pub fn modal_frame(p: &Palette, margin: i8) -> Frame {
+    Frame::new()
+        .fill(p.pane)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(margin))
+        .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: p.shadow })
+}
+
+pub fn backdrop(p: &Palette) -> Color32 {
+    Color32::from_black_alpha(if p.dark { 120 } else { 40 })
 }
 
 pub fn vsep(ui: &mut Ui) {

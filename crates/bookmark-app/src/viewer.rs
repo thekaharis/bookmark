@@ -28,21 +28,23 @@ use eframe::egui::{
 
 use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
-use crate::tabs::{self, DocState, MIN_ZOOM, OpenDoc, Tab, TabAction};
+use crate::keys::{self, Cmd, Keys};
+use crate::recent::{RecentAction, RecentDialog, RecentStore};
+use crate::tabs::{self, DocState, OpenDoc, Tab, TabAction};
 use crate::theme::{self, GUTTER, Palette, RADIUS_PAGE, RADIUS_PANE, TITLEBAR_H, TRAFFIC_LIGHTS_W};
 use crate::tools::{MergeDialog, SplitDialog};
-use crate::widgets::{self, TREE_ROW_H, TreeRow, icon_button, icon_toggle};
+use crate::widgets::{self, TREE_ROW_H, TreeRow, cmd_button, icon_button};
 use crate::worker::{DocId, Event, Job, Worker};
 
-/// Horizontal room left around the page in fit-width mode.
-const SIDE_MARGIN: f32 = 44.0;
-/// Fit-width never zooms past this; wide windows get a centred column instead of giant text.
-const MAX_FIT_ZOOM: f32 = 1.5;
 /// Pages rendered ahead/behind the viewport so scrolling doesn't flash blanks.
 const PREFETCH: usize = 1;
+/// Pages whose texture would exceed this (deep zoom) aren't prefetched or kept
+/// off-screen: one such page is already tens of MB.
+const PREFETCH_MAX_BYTES: usize = 24 << 20;
 /// Largest texture side we render. Beyond this, deep zoom needs tiling (roadmap M2).
 const MAX_TEX_SIDE: f32 = 8192.0;
 const TOAST_SECS: f64 = 4.5;
+const TOAST_FADE: f64 = 0.4;
 
 struct PageTex {
     tex: TextureHandle,
@@ -79,6 +81,16 @@ pub struct Viewer {
     tabs_open: bool,
     side_tab: SideTab,
 
+    keys: Keys,
+    recent: RecentStore,
+    recent_dialog: RecentDialog,
+    last_save: f64,
+    help_open: bool,
+    focus_page_input: bool,
+    focus_filter: bool,
+    /// Height of the page area last frame; screen-sized scrolls use it.
+    canvas_h: f32,
+
     merge: MergeDialog,
     split: SplitDialog,
     toasts: Vec<Toast>,
@@ -108,6 +120,14 @@ impl Viewer {
             sidebar_open: true,
             tabs_open: true,
             side_tab: SideTab::Contents,
+            keys: Keys::default(),
+            recent: RecentStore::load(),
+            recent_dialog: RecentDialog::default(),
+            last_save: 0.0,
+            help_open: false,
+            focus_page_input: false,
+            focus_filter: false,
+            canvas_h: 600.0,
             merge: MergeDialog::default(),
             split: SplitDialog::default(),
             toasts: Vec::new(),
@@ -117,6 +137,9 @@ impl Viewer {
         };
         if let Some(tab) = v.shot.as_ref().and_then(|s| s.tab) {
             v.side_tab = tab;
+        }
+        if let Some(prefix) = v.shot.as_ref().and_then(|s| s.prefix) {
+            v.keys.set_pending(prefix);
         }
         v.open_paths(initial);
         v
@@ -168,11 +191,23 @@ impl Viewer {
 
     fn close_tab(&mut self, id: DocId) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        self.remember_tab(i);
+        self.recent.save();
         self.worker.close(id);
         self.tabs.remove(i);
         if self.active == Some(id) {
             // Focus the tab that slid into this slot, or the one above it.
             self.active = self.tabs.get(i).or_else(|| i.checked_sub(1).and_then(|j| self.tabs.get(j))).map(|t| t.id);
+        }
+    }
+
+    /// Copy a tab's reading position and markers into the recent-files store.
+    fn remember_tab(&mut self, i: usize) {
+        let t = &self.tabs[i];
+        // While a jump is pending, the scroll position is stale (e.g. right after opening).
+        if t.doc().is_some() && t.pending_jump.is_none() {
+            let page = t.position().map_or(t.current_page, |p| p.0);
+            self.recent.update(&t.path, page, &t.markers);
         }
     }
 
@@ -183,6 +218,11 @@ impl Viewer {
         {
             self.active = Some(self.tabs[(i as isize + delta).rem_euclid(n) as usize].id);
         }
+    }
+
+    /// A modal dialog owns the keyboard and covers the page controls.
+    fn dialog_open(&self) -> bool {
+        self.merge.open || self.split.open || self.recent_dialog.open || self.help_open
     }
 
     fn toast(&mut self, ctx: &egui::Context, text: String) {
@@ -197,8 +237,19 @@ impl Viewer {
             match ev {
                 Event::Opened { doc, sizes, outline, meta } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        let pages = sizes.len();
                         t.state = DocState::Ready(OpenDoc::new(sizes, outline, meta));
                         t.pending_scroll = Some(Vec2::ZERO);
+                        // Pick up where you left off, with your markers.
+                        if let Some(r) = self.recent.get(&t.path) {
+                            t.markers = r.markers;
+                            if r.page > 0 && r.page < pages {
+                                t.jump_to(r.page, None);
+                                t.current_page = r.page; // shown in the tab strip before the tab is first drawn
+                            }
+                        }
+                        self.recent.touch(&t.path, pages);
+                        self.recent.save();
                     }
                 }
                 Event::OpenFailed { doc, error } => {
@@ -208,13 +259,11 @@ impl Viewer {
                         self.toast(ctx, format!("Error: couldn't open {name}: {error}"));
                     }
                 }
-                Event::Rendered { job, page } => {
+                Event::Rendered { job, image } => {
                     if self.active != Some(job.doc) || self.textures_for != Some(job.doc) {
                         continue; // tab switched away while rendering
                     }
-                    let image = egui::ColorImage::from_rgb([page.width as usize, page.height as usize], &page.rgb);
-                    let bytes = page.width as usize * page.height as usize * 4;
-                    drop(page);
+                    let bytes = image.pixels.len() * 4;
                     match self.textures.get_mut(&job.page) {
                         Some(t) => {
                             t.tex.set(image, TextureOptions::LINEAR);
@@ -246,133 +295,95 @@ impl Viewer {
         }
     }
 
-    fn handle_input(&mut self, ctx: &egui::Context, viewport: Vec2) {
-        #[derive(Default)]
-        struct Wants {
-            open: bool,
-            close: bool,
-            cycle: isize,
-            nth_tab: Option<usize>,
-            zoom_by: Option<f32>,
-            fit: bool,
-            scroll_by: f32,
-            go: Option<GoPage>,
-        }
-        enum GoPage {
-            Next,
-            Prev,
-            First,
-            Last,
-        }
-        let mut w = Wants::default();
-        let typing = ctx.text_edit_focused();
-        let mut dropped = Vec::new();
-
-        ctx.input_mut(|i| {
-            dropped = i
-                .raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect();
-            w.open = i.consume_key(Modifiers::COMMAND, Key::O);
-            w.close = i.consume_key(Modifiers::COMMAND, Key::W);
-            // Shift variants first: egui matches ⌘B loosely, so ⌘⇧B would also fire it.
-            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::B) {
-                self.tabs_open = !self.tabs_open;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::B) {
-                self.sidebar_open = !self.sidebar_open;
-            }
-            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)
-                || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket)
-            {
-                w.cycle = -1;
-            } else if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseBracket) {
-                w.cycle = 1;
-            }
-            let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-            for (n, k) in digits.into_iter().enumerate() {
-                if i.consume_key(Modifiers::COMMAND, k) {
-                    w.nth_tab = Some(if n == 8 { usize::MAX } else { n }); // ⌘9 = last tab
-                }
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
-                w.zoom_by = Some(1.25);
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::Minus) {
-                w.zoom_by = Some(1.0 / 1.25);
-            }
-            w.fit = i.consume_key(Modifiers::COMMAND, Key::Num0);
-            let dz = i.zoom_delta();
-            if (dz - 1.0).abs() > 1e-4 {
-                w.zoom_by = Some(dz);
-            }
-            if typing {
-                return;
-            }
-            if i.consume_key(Modifiers::NONE, Key::PageDown) || i.consume_key(Modifiers::NONE, Key::Space) {
-                w.scroll_by = viewport.y * 0.85;
-            }
-            if i.consume_key(Modifiers::NONE, Key::PageUp) || i.consume_key(Modifiers::SHIFT, Key::Space) {
-                w.scroll_by = -viewport.y * 0.85;
-            }
-            if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
-                w.go = Some(GoPage::Next);
-            }
-            if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-                w.go = Some(GoPage::Prev);
-            }
-            if i.consume_key(Modifiers::NONE, Key::Home) {
-                w.go = Some(GoPage::First);
-            }
-            if i.consume_key(Modifiers::NONE, Key::End) {
-                w.go = Some(GoPage::Last);
-            }
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
-
         if !dropped.is_empty() {
             self.open_paths(dropped);
         }
-        if w.open {
-            self.open_dialog();
-        }
-        if w.close
-            && let Some(id) = self.active
-        {
-            self.close_tab(id);
-        }
-        if w.cycle != 0 {
-            self.cycle_tab(w.cycle);
-        }
-        if let Some(n) = w.nth_tab
-            && let Some(t) = self.tabs.get(n.min(self.tabs.len().saturating_sub(1)))
-        {
-            self.active = Some(t.id);
+
+        let blocked = self.dialog_open();
+        let typing = ctx.text_edit_focused();
+        for cmd in self.keys.process(ctx, typing, blocked) {
+            self.execute(ctx, cmd);
         }
 
-        let Some(tab) = self.tab_mut() else { return };
-        if let Some(z) = w.zoom_by {
-            tab.fit_width = false;
-            tab.set_zoom(tab.zoom * z, viewport.y);
+        // Pinch / ⌘-scroll zoom.
+        let dz = ctx.input(|i| i.zoom_delta());
+        if (dz - 1.0).abs() > 1e-4 && !blocked {
+            let h = self.canvas_h;
+            if let Some(tab) = self.tab_mut() {
+                tab.zoom_by(dz, h);
+            }
         }
-        if w.fit {
-            tab.fit_width = true;
+    }
+
+    /// Run one command, from the keyboard or a button.
+    fn execute(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        const LINE: f32 = 48.0;
+        let h = self.canvas_h;
+        match cmd {
+            Cmd::Open => self.open_dialog(),
+            Cmd::Recent => self.recent_dialog.show_dialog(&self.recent),
+            Cmd::SaveCopy => self.save_copy(ctx),
+            Cmd::CloseTab => {
+                if let Some(id) = self.active {
+                    self.close_tab(id);
+                }
+            }
+            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::Merge => self.open_merge(),
+            Cmd::Split => self.split.open = self.tab().is_some_and(|t| t.doc().is_some()),
+            Cmd::NextTab => self.cycle_tab(1),
+            Cmd::PrevTab => self.cycle_tab(-1),
+            Cmd::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            Cmd::ToggleTabs => self.tabs_open = !self.tabs_open,
+            Cmd::ToggleTheme => ctx.set_theme(if theme::palette(ctx).dark { Theme::Light } else { Theme::Dark }),
+            Cmd::ShowContents | Cmd::FindContents => {
+                self.sidebar_open = true;
+                self.side_tab = SideTab::Contents;
+                self.focus_filter = cmd == Cmd::FindContents;
+            }
+            Cmd::ShowInfo => {
+                self.sidebar_open = true;
+                self.side_tab = SideTab::Info;
+            }
+            Cmd::Help => self.help_open = !self.help_open,
+            Cmd::GotoPage => self.focus_page_input = true,
+            _ => {
+                let msg = self.tab_mut().and_then(|tab| tab_command(tab, cmd, LINE, h));
+                if let Some(m) = msg {
+                    self.toast(ctx, m);
+                }
+            }
         }
-        if w.scroll_by != 0.0 {
-            tab.pending_scroll = Some(vec2(tab.scroll.x, (tab.scroll.y + w.scroll_by).max(0.0)));
+    }
+
+    fn open_merge(&mut self) {
+        self.merge.open = true;
+        if self.merge.files.is_empty() {
+            // Start from the open tabs, in tab order.
+            self.merge.files = self.tabs.iter().filter(|t| t.doc().is_some()).map(|t| t.path.clone()).collect();
         }
-        if let Some(go) = w.go {
-            let n = tab.page_count().unwrap_or(0);
-            let target = match go {
-                GoPage::Next => (tab.current_page + 1).min(n.saturating_sub(1)),
-                GoPage::Prev => tab.current_page.saturating_sub(1),
-                GoPage::First => 0,
-                GoPage::Last => n.saturating_sub(1),
+    }
+
+    fn save_copy(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tab() else { return };
+        let src = tab.path.clone();
+        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(dst) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem} copy.pdf")).save_file() else {
+            return;
+        };
+        let (tx, ctx) = (self.status_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let msg = match std::fs::copy(&src, &dst) {
+                Ok(_) => format!("Saved a copy as {}", tabs::file_name(&dst)),
+                Err(e) => format!("Error: couldn't save a copy: {e}"),
             };
-            tab.jump_to(target, None);
-        }
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
     }
 
     // --------------------------------------------------------------- title bar
@@ -389,41 +400,34 @@ impl Viewer {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
 
+        // Buttons run the same commands as their keyboard shortcuts.
+        let mut clicked = None;
+        let mut button = |ui: &mut egui::Ui, icon, label, cmd| {
+            if cmd_button(ui, icon, label, cmd, false).clicked() {
+                clicked = Some(cmd);
+            }
+        };
         ui.horizontal_centered(|ui| {
             ui.add_space(if cfg!(target_os = "macos") { TRAFFIC_LIGHTS_W } else { 8.0 });
-            if icon_toggle(ui, Icon::Sidebar, "Toggle sidebar  ⌘B", false).clicked() {
-                self.sidebar_open = !self.sidebar_open;
-            }
+            button(ui, Icon::Sidebar, "Toggle sidebar", Cmd::ToggleSidebar);
             ui.add_space(6.0);
 
             // Right-side actions first so the breadcrumb can take what's left.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
-                if icon_toggle(ui, Icon::SidebarRight, "Toggle tabs  ⌘⇧B", false).clicked() {
-                    self.tabs_open = !self.tabs_open;
-                }
-                let dark = p.dark;
-                if icon_button(ui, Icon::Theme, if dark { "Light theme" } else { "Dark theme" }).clicked() {
-                    ctx.set_theme(if dark { Theme::Light } else { Theme::Dark });
-                }
+                button(ui, Icon::SidebarRight, "Toggle tabs", Cmd::ToggleTabs);
+                button(ui, Icon::Theme, if p.dark { "Light theme" } else { "Dark theme" }, Cmd::ToggleTheme);
+                button(ui, Icon::Keyboard, "Keyboard shortcuts", Cmd::Help);
                 let has_doc = self.tab().is_some_and(|t| t.doc().is_some());
-                if ui.add_enabled_ui(has_doc, |ui| icon_button(ui, Icon::Split, "Split…")).inner.clicked() {
-                    self.split.open = true;
-                }
-                if icon_button(ui, Icon::Merge, "Merge…").clicked() {
-                    self.merge.open = true;
-                    if self.merge.files.is_empty() {
-                        // Start from the open tabs, in tab order.
-                        self.merge.files = self.tabs.iter().filter(|t| t.doc().is_some()).map(|t| t.path.clone()).collect();
-                    }
-                }
-                if icon_button(ui, Icon::Open, "Open…  ⌘O").clicked() {
-                    self.open_dialog();
-                }
-
+                ui.add_enabled_ui(has_doc, |ui| button(ui, Icon::Split, "Split…", Cmd::Split));
+                button(ui, Icon::Merge, "Merge…", Cmd::Merge);
+                button(ui, Icon::Open, "Open…", Cmd::Open);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.breadcrumb(ui, p));
             });
         });
+        if let Some(cmd) = clicked {
+            self.execute(&ctx, cmd);
+        }
     }
 
     fn breadcrumb(&self, ui: &mut egui::Ui, p: &Palette) {
@@ -457,16 +461,17 @@ impl Viewer {
 
         let tex_bytes: usize = self.textures.values().map(|t| t.bytes).sum();
         let (cached, open_tabs) = (self.textures.len(), self.tabs.len());
-        let Some(tab) = self.tab_mut() else {
+        let Some(i) = self.active_idx() else {
             ui.add_space(12.0);
             ui.label(RichText::new("No document").color(p.faint));
             return;
         };
+        let tab = &mut self.tabs[i];
         if tab.doc().is_none() {
             return;
         }
         match side {
-            SideTab::Contents => contents_ui(ui, p, tab),
+            SideTab::Contents => contents_ui(ui, p, tab, &mut self.focus_filter),
             SideTab::Info => info_ui(ui, p, tab, cached, tex_bytes, open_tabs),
         }
     }
@@ -475,6 +480,7 @@ impl Viewer {
 
     fn canvas_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let canvas = ui.max_rect();
+        self.canvas_h = canvas.height();
         let Some(tab) = self.tab() else {
             self.empty_state(ui, p);
             return;
@@ -494,7 +500,9 @@ impl Viewer {
             }
             DocState::Ready(_) => {
                 self.pages_ui(ui, p);
-                self.page_pill(ui, p, canvas);
+                if !self.dialog_open() {
+                    self.page_pill(ui, p, canvas);
+                }
             }
         }
     }
@@ -524,20 +532,9 @@ impl Viewer {
             textures.clear();
             *textures_for = Some(tab.id);
         }
-        let DocState::Ready(doc) = &mut tab.state else { return };
-
-        if tab.fit_width {
-            let z = ((avail.x - 2.0 * SIDE_MARGIN) / doc.max_page_width()).clamp(MIN_ZOOM, MAX_FIT_ZOOM);
-            if (z - tab.zoom).abs() > 1e-3 {
-                let ratio = z / tab.zoom;
-                tab.pending_scroll.get_or_insert(vec2(0.0, tab.scroll.y * ratio));
-                tab.zoom = z;
-            }
-        }
-        let zoom = tab.zoom;
-        if doc.layout_zoom != zoom {
-            doc.relayout(zoom);
-        }
+        tab.layout(avail.x);
+        let (zoom, markers) = (tab.zoom, tab.markers);
+        let DocState::Ready(doc) = &tab.state else { return };
 
         // Per-tab scroll state: egui remembers each tab's offset under its own id.
         let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab.id));
@@ -566,58 +563,63 @@ impl Viewer {
                     Some(t) => painter.add(paper.with_texture(t.tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))),
                     None => painter.add(paper),
                 };
+                // Place markers sit in the margin, like ribbons, at the marked spot.
+                for (d, m) in markers.iter().enumerate() {
+                    if let Some((pg, off)) = m
+                        && *pg == i
+                    {
+                        let y = rect.min.y + off * zoom;
+                        let badge = Rect::from_min_size(pos2(rect.min.x - 24.0, y), vec2(16.0, 20.0));
+                        marker_badge(painter, badge, d, p);
+                    }
+                }
             }
             (first, last, vp)
         });
 
         let (first, last, vp) = out.inner;
         tab.scroll = out.state.clamped_offset();
+        tab.max_scroll = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
         tab.current_page = doc.page_at(vp.min.y + vp.height() * 0.3);
 
-        // Decide what to render: nearest-to-centre first, then prefetch.
-        let n = doc.sizes.len();
+        // Device pixels per point for a page, capped so its texture stays a sane size.
+        let scale_of = |pg: usize| {
+            let s = doc.sizes[pg];
+            let scale = zoom * ppp * (MAX_TEX_SIDE / (s.width.max(s.height) * zoom * ppp)).min(1.0);
+            (scale * 100.0).round() / 100.0 // quantized, so tiny zoom jitter doesn't re-render
+        };
+        let bytes_of = |pg: usize| (doc.sizes[pg].width * scale_of(pg)) as usize * (doc.sizes[pg].height * scale_of(pg)) as usize * 4;
+        // Off-screen pages are prefetched (and kept) only while they're cheap.
+        let margin = if bytes_of(first) <= PREFETCH_MAX_BYTES { PREFETCH } else { 0 };
+
+        // Visible pages nearest the centre first, then the neighbours.
         let centre = doc.page_at(vp.center().y);
         let mut order: Vec<usize> = (first..=last).collect();
         order.sort_by_key(|&pg| pg.abs_diff(centre));
-        for d in 1..=PREFETCH {
-            if last + d < n {
-                order.push(last + d);
-            }
-            if first >= d {
-                order.push(first - d);
-            }
-        }
+        // (Before page 0, `wrapping_sub` yields a huge index that the bounds filter drops.)
+        order.extend((1..=margin).flat_map(|d| [last + d, first.wrapping_sub(d)]).filter(|&pg| pg < doc.sizes.len()));
+
         let jobs: Vec<Job> = order
-            .iter()
+            .into_iter()
             .filter(|pg| !tab.failed_pages.contains(pg))
-            .filter_map(|&pg| {
-                let s = doc.sizes[pg];
-                let mut scale = zoom * ppp;
-                let side = s.width.max(s.height) * scale;
-                if side > MAX_TEX_SIDE {
-                    scale *= MAX_TEX_SIDE / side;
-                }
-                let scale = (scale * 100.0).round() / 100.0;
-                match textures.get(&pg) {
-                    Some(t) if (t.scale - scale).abs() < 0.01 => None,
-                    _ => Some(Job { doc: tab.id, page: pg, scale }),
-                }
-            })
+            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg) })
+            .filter(|job| textures.get(&job.page).is_none_or(|t| (t.scale - job.scale).abs() >= 0.01))
             .collect();
         *idle = jobs.is_empty();
         worker.want(jobs);
 
-        // Evict textures that are no longer near the viewport.
-        let keep_lo = first.saturating_sub(PREFETCH + 1);
-        let keep_hi = last + PREFETCH + 1;
-        textures.retain(|&pg, _| pg >= keep_lo && pg <= keep_hi);
+        // Evict textures that are no longer near the viewport (one page of slack avoids thrashing).
+        let keep = first.saturating_sub(margin + 1)..=last + margin + 1;
+        textures.retain(|pg, _| keep.contains(pg));
     }
 
     /// Floating page / zoom controls, bottom-centre of the canvas.
     fn page_pill(&mut self, ui: &mut egui::Ui, p: &Palette, canvas: Rect) {
-        let Some(tab) = self.tab_mut() else { return };
+        let Some(i) = self.active_idx() else { return };
+        let Viewer { tabs, focus_page_input: focus_input, .. } = self;
+        let tab = &mut tabs[i];
         let Some(n) = tab.page_count() else { return };
-        let viewport_h = canvas.height();
+        let mut clicked = None;
         egui::Area::new(Id::unique("page-pill"))
             .order(Order::Middle) // below modal dialogs, above the pages
             .pivot(Align2::CENTER_BOTTOM)
@@ -626,9 +628,12 @@ impl Viewer {
                 widgets::floating_frame(p).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if icon_button(ui, Icon::ChevronLeft, "Previous page  ←").clicked() {
-                            tab.jump_to(tab.current_page.saturating_sub(1), None);
-                        }
+                        let mut button = |ui: &mut egui::Ui, icon, label, cmd, on| {
+                            if cmd_button(ui, icon, label, cmd, on).clicked() {
+                                clicked = Some(cmd);
+                            }
+                        };
+                        button(ui, Icon::ChevronLeft, "Previous page", Cmd::PrevPage, false);
                         let digits = n.to_string().len().max(2) as f32;
                         let field = ui.add(
                             TextEdit::singleline(&mut tab.page_input)
@@ -639,38 +644,35 @@ impl Viewer {
                                 .align(Align2::RIGHT_CENTER)
                                 .desired_width(digits * 7.8),
                         );
+                        if std::mem::take(focus_input) {
+                            field.request_focus();
+                            tab.page_input.clear();
+                        }
                         if field.lost_focus()
                             && ui.input(|i| i.key_pressed(Key::Enter))
                             && let Ok(pg) = tab.page_input.trim().parse::<usize>()
                         {
-                            tab.jump_to(pg.saturating_sub(1), None);
+                            tab.leap_to(pg.saturating_sub(1), None);
                         }
                         if !field.has_focus() {
                             tab.page_input = (tab.current_page + 1).to_string();
                         }
                         ui.label(RichText::new(format!(" / {n}")).color(p.muted));
-                        if icon_button(ui, Icon::ChevronRight, "Next page  →").clicked() {
-                            tab.jump_to(tab.current_page + 1, None);
-                        }
+                        button(ui, Icon::ChevronRight, "Next page", Cmd::NextPage, false);
                         widgets::vsep(ui);
-                        if icon_button(ui, Icon::Minus, "Zoom out  ⌘−").clicked() {
-                            tab.fit_width = false;
-                            tab.set_zoom(tab.zoom / 1.25, viewport_h);
-                        }
+                        button(ui, Icon::Minus, "Zoom out", Cmd::ZoomOut, false);
                         ui.add_sized(
                             vec2(44.0, 24.0),
                             egui::Label::new(RichText::new(format!("{:.0}%", tab.zoom * 100.0)).color(p.text)).selectable(false),
                         );
-                        if icon_button(ui, Icon::Plus, "Zoom in  ⌘+").clicked() {
-                            tab.fit_width = false;
-                            tab.set_zoom(tab.zoom * 1.25, viewport_h);
-                        }
-                        if icon_toggle(ui, Icon::FitWidth, "Fit width  ⌘0", tab.fit_width).clicked() {
-                            tab.fit_width = !tab.fit_width;
-                        }
+                        button(ui, Icon::Plus, "Zoom in", Cmd::ZoomIn, false);
+                        button(ui, Icon::FitWidth, "Fit width", Cmd::FitWidth, tab.fit_width);
                     });
                 });
             });
+        if let Some(cmd) = clicked {
+            self.execute(ui.ctx(), cmd);
+        }
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context, p: &Palette, canvas: Rect) {
@@ -686,7 +688,7 @@ impl Viewer {
             .show(ctx, |ui| {
                 for t in &self.toasts {
                     let age = now - t.born;
-                    let alpha = ((TOAST_SECS - age) / 0.4).clamp(0.0, 1.0) as f32;
+                    let alpha = ((TOAST_SECS - age) / TOAST_FADE).clamp(0.0, 1.0) as f32;
                     widgets::floating_frame(p).inner_margin(Margin::symmetric(12, 8)).multiply_with_opacity(alpha).show(ui, |ui| {
                         ui.set_max_width(360.0);
                         let color = if t.error { p.danger } else { p.text };
@@ -695,7 +697,9 @@ impl Viewer {
                     ui.add_space(6.0);
                 }
             });
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // Wake up when the oldest toast starts fading, then every frame while it fades.
+        let until_fade = self.toasts.iter().map(|t| TOAST_SECS - TOAST_FADE - (now - t.born)).fold(f64::MAX, f64::min);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until_fade.max(0.0)));
     }
 
     fn tab_strip_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -712,7 +716,7 @@ impl Viewer {
     }
 }
 
-fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab) {
+fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut bool) {
     let active = tab.active_outline();
     let Some(doc) = tab.doc() else { return };
     if doc.outline.is_empty() {
@@ -729,7 +733,11 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab) {
         tab.tree_scroll_to = true;
     }
 
-    widgets::search_field(ui, &mut tab.filter, "Filter contents");
+    let field = widgets::search_field(ui, &mut tab.filter, "Filter contents");
+    if std::mem::take(focus_filter) {
+        field.request_focus();
+    }
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     ui.add_space(4.0);
 
     let scroll_to_active = std::mem::take(&mut tab.tree_scroll_to);
@@ -738,7 +746,7 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab) {
     let visible: Vec<usize> = if filter.is_empty() {
         (0..doc.outline.len()).filter(|&i| doc.ancestors(i).all(|a| tab.expanded.contains(&a))).collect()
     } else {
-        (0..doc.outline.len()).filter(|&i| doc.outline[i].title.to_lowercase().contains(&filter)).collect()
+        (0..doc.outline.len()).filter(|&i| doc.titles_lower[i].contains(&filter)).collect()
     };
 
     let mut area = egui::ScrollArea::vertical().auto_shrink(false).id_salt(("tree", tab.id));
@@ -752,6 +760,14 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab) {
 
     let mut jump = None;
     let mut toggle = None;
+    // Enter in the filter jumps to the first match.
+    if enter
+        && !filter.is_empty()
+        && let Some(item) = visible.first().map(|&i| &doc.outline[i])
+        && let Some(pg) = item.page
+    {
+        jump = Some((pg, item.top));
+    }
     area.show_rows(ui, TREE_ROW_H, visible.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for &i in &visible[range] {
@@ -783,14 +799,13 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab) {
         tab.expanded.insert(i);
     }
     if let Some((pg, top)) = jump {
-        tab.jump_to(pg, top);
+        tab.leap_to(pg, top);
     }
 }
 
 fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: usize, open_tabs: usize) {
     let Some(doc) = tab.doc() else { return };
     let m = &doc.meta;
-    let file_size = std::fs::metadata(&tab.path).map(|m| m.len()).unwrap_or(0);
     let size = doc.sizes.first().map(|s| {
         format!("{:.0} × {:.0} pt  ·  {:.0} × {:.0} mm", s.width, s.height, s.width / 72.0 * 25.4, s.height / 72.0 * 25.4)
     });
@@ -820,7 +835,7 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
 
         section(ui, "File");
         field(ui, "Name", &tab.name());
-        field(ui, "Size", &format!("{:.1} MB", file_size as f64 / 1e6));
+        field(ui, "Size", &format!("{:.1} MB", m.file_size as f64 / 1e6));
         field(ui, "Pages", &m.page_count.to_string());
         field(ui, "Page size", size.as_deref().unwrap_or(""));
         field(ui, "Format", &m.format);
@@ -833,6 +848,11 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
         field(ui, "Creator", &m.creator);
         field(ui, "Producer", &m.producer);
 
+        let set: Vec<String> =
+            tab.markers.iter().enumerate().filter_map(|(d, m)| m.map(|(pg, _)| format!("{d} → p. {}", pg + 1))).collect();
+        section(ui, "Markers");
+        field(ui, "^K 0–9 sets · ^Q 0–9 jumps", &if set.is_empty() { "None yet".to_owned() } else { set.join("   ") });
+
         section(ui, "Memory");
         field(ui, "Rendered pages held", &format!("{cached}  ·  {:.1} MB", tex_bytes as f64 / 1e6));
         field(ui, "Open tabs", &format!("{open_tabs}  (only the active one holds pages)"));
@@ -841,6 +861,13 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
 }
 
 impl eframe::App for Viewer {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for i in 0..self.tabs.len() {
+            self.remember_tab(i);
+        }
+        self.recent.save();
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
@@ -849,8 +876,7 @@ impl eframe::App for Viewer {
         let ctx = ui.ctx().clone();
         let p = theme::palette(&ctx);
         self.handle_events(&ctx);
-        let viewport = ctx.content_rect().size();
-        self.handle_input(&ctx, viewport);
+        self.handle_input(&ctx);
 
         egui::Panel::top("titlebar")
             .exact_size(TITLEBAR_H)
@@ -896,9 +922,41 @@ impl eframe::App for Viewer {
             });
 
         self.toasts_ui(&ctx, &p, canvas);
+        self.keys.overlay(&ctx, &p, canvas.left_bottom() + vec2(14.0, -66.0)); // clear of the page pill
 
-        let doc_info = self.tab().and_then(|t| t.page_count().map(|n| (t.path.clone(), n)));
-        self.split.show(&ctx, &self.status_tx, doc_info.as_ref().map(|(p, n)| (p, *n)));
+        let open_now: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();
+        match self.recent_dialog.show(&ctx, &self.recent, &open_now) {
+            Some(RecentAction::Open(path)) => {
+                if path.exists() {
+                    self.open_paths(vec![path]);
+                } else {
+                    self.toast(&ctx, format!("Error: {} no longer exists", path.display()));
+                }
+            }
+            Some(RecentAction::Remove(path)) => {
+                self.recent.remove(&path);
+                self.recent.save();
+            }
+            None => {}
+        }
+        if self.help_open {
+            self.help_open = help_modal(&ctx, &p);
+        }
+
+        // Keep reading positions on disk, at most every few seconds.
+        if let Some(i) = self.active_idx() {
+            self.remember_tab(i);
+        }
+        let now = ctx.input(|i| i.time);
+        if now - self.last_save > 5.0 {
+            self.recent.save();
+            self.last_save = now;
+        }
+
+        if self.split.open {
+            let doc = self.active_idx().and_then(|i| self.tabs[i].page_count().map(|n| (&self.tabs[i].path, n)));
+            self.split.show(&ctx, &self.status_tx, doc);
+        }
         self.merge.show(&ctx, &self.status_tx);
 
         if let Some(shot) = self.shot.take() {
@@ -934,6 +992,8 @@ impl Viewer {
                     self.split.open = true;
                     self.split.ranges = "1-18; 19-120; 121-end".into();
                 }
+                "recent" => self.recent_dialog.show_dialog(&self.recent),
+                "help" => self.help_open = true,
                 _ => {}
             }
         }
@@ -942,6 +1002,95 @@ impl Viewer {
         }
         shot
     }
+}
+
+/// Commands that act on the active tab. Returns a message to show, if any.
+fn tab_command(tab: &mut Tab, cmd: Cmd, line: f32, h: f32) -> Option<String> {
+    let n = tab.page_count()?;
+    let (page, off) = tab.position().unwrap_or((tab.current_page, 0.0));
+    match cmd {
+        Cmd::LineUp => tab.scroll_by(0.0, -line),
+        Cmd::LineDown => tab.scroll_by(0.0, line),
+        Cmd::HalfUp => tab.scroll_by(0.0, -h * 0.5),
+        Cmd::HalfDown => tab.scroll_by(0.0, h * 0.5),
+        Cmd::ScreenUp => tab.scroll_by(0.0, -h * 0.9),
+        Cmd::ScreenDown => tab.scroll_by(0.0, h * 0.9),
+        Cmd::ScrollLeft => tab.scroll_by(-line * 2.0, 0.0),
+        Cmd::ScrollRight => tab.scroll_by(line * 2.0, 0.0),
+        // Previous page: first back to the top of this page if we're partway down it.
+        Cmd::PrevPage => tab.jump_to(if off > 24.0 { page } else { page.saturating_sub(1) }, None),
+        Cmd::NextPage => tab.jump_to((page + 1).min(n - 1), None),
+        Cmd::Top => tab.leap_to(0, None),
+        Cmd::End => tab.leap_to(n - 1, None),
+        Cmd::PrevSection | Cmd::NextSection | Cmd::PrevChapter | Cmd::NextChapter => {
+            let forward = matches!(cmd, Cmd::NextSection | Cmd::NextChapter);
+            let chapters = matches!(cmd, Cmd::PrevChapter | Cmd::NextChapter);
+            match tab.section_target(forward, chapters) {
+                Some((pg, top)) => tab.leap_to(pg, top),
+                None if tab.doc().is_some_and(|d| d.outline.is_empty()) => return Some("This document has no outline".into()),
+                None => {
+                    let what = if chapters { "chapter" } else { "section" };
+                    return Some(format!("No {} {what}", if forward { "next" } else { "previous" }));
+                }
+            }
+        }
+        Cmd::Back => {
+            if !tab.go_back() {
+                return Some("No earlier position".into());
+            }
+        }
+        Cmd::GotoMarker(d) => match tab.markers[d as usize] {
+            Some((pg, off)) => tab.leap_to(pg, Some(off)),
+            None => return Some(format!("Marker {d} isn't set. ^K {d} sets it")),
+        },
+        Cmd::SetMarker(d) => {
+            tab.markers[d as usize] = Some((page, off));
+            return Some(format!("Marker {d} set on p. {}", page + 1));
+        }
+        Cmd::ZoomIn => tab.zoom_by(1.25, h),
+        Cmd::ZoomOut => tab.zoom_by(1.0 / 1.25, h),
+        Cmd::ActualSize => tab.set_zoom(1.0, h),
+        Cmd::FitWidth => tab.fit_width = !tab.fit_width,
+        _ => {}
+    }
+    None
+}
+
+/// A small ribbon with the marker's digit, drawn in the page margin.
+fn marker_badge(painter: &egui::Painter, r: Rect, digit: usize, p: &Palette) {
+    let notch = 5.0;
+    let pts = vec![
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        pos2(r.center().x, r.max.y - notch),
+        r.left_bottom(),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, p.accent, Stroke::NONE));
+    painter.text(pos2(r.center().x, r.min.y + 7.5), Align2::CENTER_CENTER, digit.to_string(), theme::medium(10.5), p.accent_text);
+}
+
+/// The keyboard shortcut sheet. Returns whether it stays open.
+fn help_modal(ctx: &egui::Context, p: &Palette) -> bool {
+    let mut close = false;
+    let modal = egui::Modal::new(Id::unique("help")).frame(widgets::modal_frame(p, 20)).backdrop_color(widgets::backdrop(p));
+    let resp = modal.show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 100.0).clamp(640.0, 1120.0));
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Keyboard shortcuts").font(theme::medium(14.0)).color(p.text));
+                ui.add_space(2.0);
+                ui.label(RichText::new("WordStar style: hold Ctrl (^), or press a prefix (^K ^Q ^O) and then a key.").color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                close |= icon_button(ui, Icon::Close, "Close  esc").clicked();
+            });
+        });
+        ui.add_space(14.0);
+        keys::help_ui(ui, p);
+    });
+    close |= ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::J) || i.consume_key(Modifiers::NONE, Key::F1));
+    !(close || resp.should_close())
 }
 
 /// PDF dates look like `D:20251017084740Z`; show `2025-10-17 08:47`.
