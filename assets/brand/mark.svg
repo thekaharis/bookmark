@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Bookmark</title>
+  <!-- One-colour mark (favicons, menu bar, README): a page with the ribbon
+       set off by a knocked-out gap. Inherits currentColor. -->
+  <defs>
+    <mask id="cut">
+      <rect width="64" height="64" fill="#fff"/>
+      <path d="M30 6H42V31L36 26.5L30 31Z" fill="#000" stroke="#000" stroke-width="6" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="12" y="11" width="40" height="48" rx="5" fill="currentColor" mask="url(#cut)"/>
+  <path d="M30 6.5Q30 5 31.5 5H40.5Q42 5 42 6.5V31L36 26.5L30 31Z" fill="currentColor"/>
+</svg>

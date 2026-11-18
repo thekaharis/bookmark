@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Bookmark</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#222224"/>
+      <stop offset="1" stop-color="#141415"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eeede9"/>
+      <stop offset="1" stop-color="#dfded9"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7f9cba"/>
+      <stop offset="1" stop-color="#9ab5cf"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="18"/>
+      <feOffset dy="14"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.45"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- macOS icon body: 824×824 on a 1024 canvas -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="2"/>
+
+  <!-- the page -->
+  <g filter="url(#shadow)">
+    <rect x="292" y="222" width="440" height="580" rx="30" fill="url(#paper)"/>
+  </g>
+
+  <!-- text lines -->
+  <g stroke="#b3b1ab" stroke-width="22" stroke-linecap="round" fill="none">
+    <path d="M356 324H524"/>
+    <path d="M356 392H500"/>
+    <path d="M356 460H668"/>
+    <path d="M356 528H668"/>
+    <path d="M356 596H668"/>
+    <path d="M356 664H560"/>
+  </g>
+
+  <!-- the ribbon, hanging from the top edge -->
+  <path d="M574 186Q574 178 582 178H660Q668 178 668 186V412L621 374L574 412Z" fill="url(#ribbon)"/>
+</svg>

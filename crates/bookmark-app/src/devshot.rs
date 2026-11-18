@@ -1,0 +1,61 @@
+//! Development aid: render one settled frame to an image and quit.
+//!
+//! ```text
+//! BOOKMARK_SHOT=out.ppm BOOKMARK_THEME=light BOOKMARK_PAGE=20 \
+//! BOOKMARK_TAB=info BOOKMARK_DIALOG=merge bookmark file.pdf
+//! ```
+//! Used to review the UI without driving it by hand. Inert unless
+//! `BOOKMARK_SHOT` is set.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Theme};
+
+use crate::viewer::SideTab;
+
+pub struct DevShot {
+    path: PathBuf,
+    pub theme: Option<Theme>,
+    pub page: Option<usize>,
+    pub tab: Option<SideTab>,
+    pub dialog: Option<String>,
+    settled: u32,
+    requested: bool,
+}
+
+impl DevShot {
+    pub fn from_env() -> Option<Self> {
+        let path = PathBuf::from(std::env::var_os("BOOKMARK_SHOT")?);
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Some(Self {
+            path,
+            theme: var("BOOKMARK_THEME").map(|t| if t == "light" { Theme::Light } else { Theme::Dark }),
+            page: var("BOOKMARK_PAGE").and_then(|p| p.parse().ok()),
+            tab: var("BOOKMARK_TAB").map(|t| if t == "info" { SideTab::Info } else { SideTab::Contents }),
+            dialog: var("BOOKMARK_DIALOG"),
+            settled: 0,
+            requested: false,
+        })
+    }
+
+    /// Call once per frame. Takes the shot after rendering has been idle for a while.
+    pub fn tick(&mut self, ctx: &egui::Context, idle: bool) {
+        ctx.request_repaint();
+        self.settled = if idle { self.settled + 1 } else { 0 };
+        if self.requested || self.settled < 20 {
+            return;
+        }
+        self.requested = true;
+        let path = self.path.clone();
+        ctx.request_screenshot(move |img| {
+            let [w, h] = img.size;
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            out.reserve(w * h * 3);
+            for px in &img.pixels {
+                out.extend_from_slice(&[px.r(), px.g(), px.b()]);
+            }
+            let _ = std::fs::write(&path, out);
+            std::process::exit(0);
+        });
+    }
+}

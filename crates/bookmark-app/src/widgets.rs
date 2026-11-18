@@ -1,0 +1,224 @@
+//! Small custom controls that make up Bookmark's chrome.
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Response, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    vec2,
+};
+
+use crate::icons::{self, Icon};
+use crate::theme::{self, Palette, RADIUS_CTRL};
+
+/// A square, flat icon button: muted at rest, soft fill on hover.
+pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    icon_toggle(ui, icon, tip, false)
+}
+
+pub fn icon_toggle(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
+    let p = theme::palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let resp = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let bg = if resp.is_pointer_button_down_on() || on {
+            p.selected
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, RADIUS_CTRL, bg);
+        let fg = if !enabled {
+            p.faint
+        } else if resp.hovered() || on {
+            p.text
+        } else {
+            p.muted
+        };
+        icons::paint(ui.painter(), icon, icons::square(rect.center(), 15.0), fg);
+    }
+    resp
+}
+
+/// Text button. `primary` gets the accent fill; otherwise it is a ghost button.
+pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
+    let p = theme::palette(ui.ctx());
+    let font = theme::mono(12.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let size = vec2(galley.size().x + 24.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(if ui.is_enabled() { CursorIcon::PointingHand } else { CursorIcon::NotAllowed });
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let (bg, fg, stroke) = if primary {
+            let bg = if !enabled {
+                p.accent.gamma_multiply(0.4)
+            } else if resp.hovered() {
+                p.accent.gamma_multiply(1.1)
+            } else {
+                p.accent
+            };
+            (bg, p.accent_text, Stroke::NONE)
+        } else {
+            let bg = if resp.hovered() && enabled { p.hover } else { Color32::TRANSPARENT };
+            (bg, if enabled { p.text } else { p.faint }, Stroke::new(1.0, p.border))
+        };
+        ui.painter().rect(rect, RADIUS_CTRL, bg, stroke, StrokeKind::Inside);
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    }
+    resp
+}
+
+/// A two-or-more segment switch, like the tabs at the top of the sidebar.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
+    let p = theme::palette(ui.ctx());
+    let width = ui.available_width();
+    let (outer, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    ui.painter().rect_filled(outer, RADIUS_CTRL + 1, p.hover);
+    let seg_w = (outer.width() - 4.0) / options.len() as f32;
+    for (i, (opt, label)) in options.iter().enumerate() {
+        let r = egui::Rect::from_min_size(outer.min + vec2(2.0 + i as f32 * seg_w, 2.0), vec2(seg_w, outer.height() - 4.0));
+        let resp = ui.interact(r, ui.scope_id().with(("seg", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let on = *value == *opt;
+        if resp.clicked() {
+            *value = *opt;
+        }
+        if on {
+            ui.painter().rect(r, RADIUS_CTRL, p.pane, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        }
+        let fg = if on || resp.hovered() { p.text } else { p.muted };
+        let font = if on { theme::medium(11.5) } else { theme::mono(11.5) };
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, font, fg);
+    }
+}
+
+/// Search box with a leading magnifier, borderless until focused.
+pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
+    let p = theme::palette(ui.ctx());
+    let frame = Frame::new().fill(Color32::TRANSPARENT).corner_radius(RADIUS_CTRL).inner_margin(Margin::symmetric(8, 4));
+    frame
+        .show(ui, |ui| {
+            let row = vec2(ui.available_width(), 20.0);
+            ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                icons::paint(ui.painter(), Icon::Search, r, p.muted);
+                ui.add(
+                    TextEdit::singleline(text)
+                        .hint_text(egui::RichText::new(hint).color(p.muted))
+                        .frame(Frame::NONE)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner
+        })
+        .inner
+}
+
+/// One row of the outline tree. Returns (row response, chevron response).
+pub struct TreeRow<'a> {
+    pub title: &'a str,
+    pub depth: usize,
+    pub page: Option<usize>,
+    pub has_children: bool,
+    pub expanded: bool,
+    pub active: bool,
+}
+
+pub const TREE_ROW_H: f32 = 26.0;
+
+impl TreeRow<'_> {
+    pub fn show(self, ui: &mut Ui) -> (Response, Option<Response>) {
+        let p = theme::palette(ui.ctx());
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, TREE_ROW_H), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+        let bg = if self.active {
+            p.selected
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, RADIUS_CTRL, bg);
+
+        let indent = 8.0 + self.depth as f32 * 14.0;
+        let chevron_rect = egui::Rect::from_center_size(egui::pos2(rect.min.x + indent + 6.0, rect.center().y), vec2(16.0, 16.0));
+        let chevron = if self.has_children {
+            let c = ui
+                .interact(chevron_rect.expand(3.0), resp.id.with("chevron"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let icon = if self.expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+            icons::paint(ui.painter(), icon, icons::square(chevron_rect.center(), 12.0), if c.hovered() { p.text } else { p.faint });
+            Some(c)
+        } else {
+            None
+        };
+
+        // Page number, right-aligned and faint.
+        let mut right = rect.max.x - 8.0;
+        if let Some(pg) = self.page {
+            let r = ui.painter().text(
+                egui::pos2(right, rect.center().y),
+                Align2::RIGHT_CENTER,
+                (pg + 1).to_string(),
+                theme::mono(11.0),
+                if self.active { p.muted } else { p.faint },
+            );
+            right = r.min.x - 10.0;
+        }
+
+        let text_x = rect.min.x + indent + 18.0;
+        let font = if self.depth == 0 { theme::medium(12.0) } else { theme::mono(12.0) };
+        let color = if self.active || resp.hovered() {
+            p.text
+        } else if self.depth == 0 {
+            p.text.gamma_multiply(0.92)
+        } else {
+            p.muted
+        };
+        let galley = ui.painter().layout(self.title.to_owned(), font, color, f32::INFINITY);
+        let clip = egui::Rect::from_min_max(egui::pos2(text_x, rect.min.y), egui::pos2(right, rect.max.y));
+        ui.painter()
+            .with_clip_rect(clip)
+            .galley(egui::pos2(text_x, rect.center().y - galley.size().y / 2.0), galley.clone(), color);
+        if galley.size().x > clip.width() {
+            // soft fade instead of a hard cut
+            let fade = egui::Rect::from_min_max(egui::pos2(right - 18.0, rect.min.y), egui::pos2(right, rect.max.y));
+            fade_right(ui, fade, bg_or(bg, p));
+        }
+
+        (resp.on_hover_text_at_pointer(self.title), chevron)
+    }
+}
+
+fn bg_or(bg: Color32, p: Palette) -> Color32 {
+    if bg == Color32::TRANSPARENT { p.pane } else { bg }
+}
+
+fn fade_right(ui: &Ui, rect: egui::Rect, to: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let clear = to.gamma_multiply(0.0);
+    mesh.colored_vertex(rect.left_top(), clear);
+    mesh.colored_vertex(rect.right_top(), to);
+    mesh.colored_vertex(rect.right_bottom(), to);
+    mesh.colored_vertex(rect.left_bottom(), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
+}
+
+/// Frame for floating elements: the page pill, toasts.
+pub fn floating_frame(p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.pane)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(6, 4))
+        .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: p.shadow })
+}
+
+pub fn vsep(ui: &mut Ui) {
+    let p = theme::palette(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
+    ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, p.border));
+}

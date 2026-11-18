@@ -22,7 +22,9 @@ target/release/bm split file.pdf -r "1-3; 4; 5-end" -o outdir
 target/release/bm bench file.pdf              # render every page, report timings
 ```
 
-Viewer keys: ⌘O open · ⌘+ / ⌘− zoom · ⌘0 fit width · ← → page · Space / PageUp / PageDown · Home / End.
+Viewer keys: ⌘O open · ⌘B sidebar · ⌘+ / ⌘− zoom · ⌘0 fit width · ← → page · Space / PageUp / PageDown · Home / End.
+
+The UI follows the system light/dark setting (toggle with the ◐ button) and uses SF Mono from macOS, falling back to Menlo, then to the built-in Hack.
 
 See [ROADMAP.md](ROADMAP.md) for architecture, measurements and plans.
 

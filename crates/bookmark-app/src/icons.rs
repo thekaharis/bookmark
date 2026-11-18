@@ -1,0 +1,125 @@
+//! Line icons drawn with the painter: crisp at any scale, no icon font or
+//! image assets to ship. Each icon is drawn into a square `rect` with a thin
+//! stroke, in the style of modern editor chrome.
+
+use std::f32::consts::{PI, TAU};
+
+use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Sidebar,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    Plus,
+    Minus,
+    FitWidth,
+    Search,
+    Open,
+    Merge,
+    Split,
+    Theme,
+    Close,
+    Document,
+}
+
+pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let u = s / 16.0; // design grid: 16×16
+    let at = |x: f32, y: f32| pos2(c.x + (x - 8.0) * u, c.y + (y - 8.0) * u);
+    let stroke = Stroke::new((1.25 * u).max(1.0), color);
+    let line = |pts: &[Pos2]| p.add(Shape::line(pts.to_vec(), stroke));
+
+    match icon {
+        Icon::Sidebar => {
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, egui_inside());
+            line(&[at(6.0, 3.0), at(6.0, 13.0)]);
+        }
+        Icon::ChevronLeft => {
+            line(&[at(10.0, 4.0), at(6.0, 8.0), at(10.0, 12.0)]);
+        }
+        Icon::ChevronRight => {
+            line(&[at(6.0, 4.0), at(10.0, 8.0), at(6.0, 12.0)]);
+        }
+        Icon::ChevronDown => {
+            line(&[at(4.5, 6.5), at(8.0, 10.0), at(11.5, 6.5)]);
+        }
+        Icon::ChevronUp => {
+            line(&[at(4.5, 9.5), at(8.0, 6.0), at(11.5, 9.5)]);
+        }
+        Icon::Plus => {
+            line(&[at(8.0, 3.5), at(8.0, 12.5)]);
+            line(&[at(3.5, 8.0), at(12.5, 8.0)]);
+        }
+        Icon::Minus => {
+            line(&[at(3.5, 8.0), at(12.5, 8.0)]);
+        }
+        Icon::FitWidth => {
+            line(&[at(2.5, 4.0), at(2.5, 12.0)]);
+            line(&[at(13.5, 4.0), at(13.5, 12.0)]);
+            line(&[at(5.0, 8.0), at(11.0, 8.0)]);
+            line(&[at(7.0, 6.0), at(5.0, 8.0), at(7.0, 10.0)]);
+            line(&[at(9.0, 6.0), at(11.0, 8.0), at(9.0, 10.0)]);
+        }
+        Icon::Search => {
+            p.circle_stroke(at(7.0, 7.0), 4.0 * u, stroke);
+            line(&[at(10.0, 10.0), at(13.0, 13.0)]);
+        }
+        Icon::Open => {
+            // folder
+            line(&[at(2.0, 12.5), at(2.0, 3.5), at(6.0, 3.5), at(7.5, 5.0), at(14.0, 5.0), at(14.0, 12.5), at(2.0, 12.5)]);
+        }
+        Icon::Merge => {
+            // two stacked sheets
+            p.rect_stroke(Rect::from_min_max(at(5.0, 2.0), at(13.0, 11.0)), 1.5 * u, stroke, egui_inside());
+            line(&[at(3.0, 5.0), at(3.0, 14.0), at(10.0, 14.0)]);
+        }
+        Icon::Split => {
+            // a sheet cut in two
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(7.0, 13.0)), 1.5 * u, stroke, egui_inside());
+            p.rect_stroke(Rect::from_min_max(at(9.0, 3.0), at(14.0, 13.0)), 1.5 * u, stroke, egui_inside());
+        }
+        Icon::Theme => {
+            // half-filled circle
+            let r = 5.5 * u;
+            p.circle_stroke(c, r, stroke);
+            let n = 24;
+            let pts: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let a = -PI / 2.0 + PI * i as f32 / n as f32;
+                    c + Vec2::angled(a) * r
+                })
+                .collect();
+            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Close => {
+            line(&[at(4.5, 4.5), at(11.5, 11.5)]);
+            line(&[at(11.5, 4.5), at(4.5, 11.5)]);
+        }
+        Icon::Document => {
+            line(&[at(10.0, 1.5), at(3.5, 1.5), at(3.5, 14.5), at(12.5, 14.5), at(12.5, 4.0), at(10.0, 1.5)]);
+            line(&[at(10.0, 1.5), at(10.0, 4.0), at(12.5, 4.0)]);
+            line(&[at(6.0, 8.0), at(10.0, 8.0)]);
+            line(&[at(6.0, 10.5), at(10.0, 10.5)]);
+        }
+    }
+}
+
+fn egui_inside() -> eframe::egui::StrokeKind {
+    eframe::egui::StrokeKind::Middle
+}
+
+/// A small spinner arc, for "rendering…" states.
+#[allow(dead_code)]
+pub fn spinner(p: &Painter, centre: Pos2, r: f32, t: f64, color: Color32) {
+    let start = (t * 4.0) as f32 % TAU;
+    let pts: Vec<Pos2> = (0..=20).map(|i| centre + Vec2::angled(start + i as f32 / 20.0 * 4.0) * r).collect();
+    p.add(Shape::line(pts, Stroke::new(1.5, color)));
+}
+
+pub fn square(centre: Pos2, size: f32) -> Rect {
+    Rect::from_center_size(centre, vec2(size, size))
+}
