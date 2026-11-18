@@ -1,14 +1,19 @@
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use mupdf::pdf::PdfDocument;
-use mupdf::{Colorspace, DestinationKind, Device, Matrix, MetadataName, Pixmap};
+use mupdf::{Colorspace, DestinationKind, Device, Matrix, MetadataName, Pixmap, TextPage};
 
 /// Page dimensions in PDF points (1/72 inch), rotation already applied.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// `x0`, `y0`: where the page box starts in page space (usually 0, 0), so
+/// annotation and text coordinates can be placed on the rendered page.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PageSize {
     pub width: f32,
     pub height: f32,
+    pub x0: f32,
+    pub y0: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,8 +56,14 @@ pub struct RenderedPage {
 }
 
 pub struct Doc {
-    inner: PdfDocument,
+    pub(crate) inner: PdfDocument,
+    pub(crate) path: PathBuf,
     file_size: u64,
+    /// Text layout of the page being selected, kept while a highlight is dragged.
+    pub(crate) stext: RefCell<Option<(usize, TextPage)>>,
+    /// Edited since opening or the last save. (MuPDF's own flag stays set after
+    /// an incremental save, so it's tracked here.)
+    pub(crate) dirty: bool,
 }
 
 impl Doc {
@@ -61,7 +72,10 @@ impl Doc {
         let s = path.to_str().context("path is not valid UTF-8")?;
         let inner = PdfDocument::open(s).with_context(|| format!("opening {}", path.display()))?;
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        Ok(Self { inner, file_size })
+        // Record edits so they can be undone.
+        // SAFETY: valid document on this thread; enabling the journal only allocates.
+        unsafe { mupdf_sys::pdf_enable_journal(crate::ffi::context(), crate::ffi::pdf(&inner)) };
+        Ok(Self { inner, path: path.to_path_buf(), file_size, stext: RefCell::new(None), dirty: false })
     }
 
     pub fn page_count(&self) -> Result<usize> {
@@ -75,7 +89,7 @@ impl Doc {
         (0..self.inner.page_count()?)
             .map(|i| {
                 let b = self.inner.load_page(i)?.bounds()?;
-                Ok(PageSize { width: b.width(), height: b.height() })
+                Ok(PageSize { width: b.width(), height: b.height(), x0: b.x0, y0: b.y0 })
             })
             .collect()
     }

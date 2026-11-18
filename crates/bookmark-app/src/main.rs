@@ -5,6 +5,7 @@ mod finder;
 mod fuzzy;
 mod icons;
 mod keys;
+mod markup;
 mod recent;
 mod tabs;
 mod theme;

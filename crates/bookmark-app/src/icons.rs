@@ -25,6 +25,12 @@ pub enum Icon {
     Close,
     Document,
     Keyboard,
+    Pointer,
+    Marker,
+    Pen,
+    Eraser,
+    Undo,
+    Redo,
 }
 
 pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
@@ -111,6 +117,42 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
                 p.circle_filled(at(x, 6.8), 0.7 * u, color);
             }
             line(&[at(5.0, 9.8), at(11.0, 9.8)]);
+        }
+        Icon::Pointer => {
+            // arrow cursor
+            let pts = vec![at(4.0, 2.5), at(4.0, 13.0), at(6.8, 10.4), at(8.8, 14.2), at(10.4, 13.4), at(8.5, 9.8), at(12.0, 9.6)];
+            p.add(Shape::closed_line(pts, stroke));
+        }
+        Icon::Marker => {
+            // a chisel-tip highlighter, tilted
+            let body = vec![at(9.5, 2.0), at(14.0, 6.5), at(8.0, 12.5), at(3.5, 8.0)];
+            p.add(Shape::closed_line(body, stroke));
+            line(&[at(3.5, 8.0), at(2.0, 12.0), at(4.0, 14.0), at(8.0, 12.5)]);
+            line(&[at(1.5, 14.8), at(6.0, 14.8)]);
+        }
+        Icon::Pen => {
+            let body = vec![at(11.0, 2.0), at(14.0, 5.0), at(5.5, 13.5), at(2.0, 14.0), at(2.5, 10.5)];
+            p.add(Shape::closed_line(body, stroke));
+            line(&[at(9.5, 3.5), at(12.5, 6.5)]);
+        }
+        Icon::Eraser => {
+            let body = vec![at(9.0, 2.5), at(14.5, 8.0), at(8.5, 14.0), at(5.0, 14.0), at(1.5, 10.5)];
+            p.add(Shape::closed_line(body, stroke));
+            line(&[at(5.0, 6.5), at(11.0, 12.5)]);
+            line(&[at(8.5, 14.0), at(14.5, 14.0)]);
+        }
+        Icon::Undo | Icon::Redo => {
+            // ↶: a half circle over the top, arrowhead on the left (mirrored for redo).
+            let flip = |x: f32| if icon == Icon::Redo { 16.0 - x } else { x };
+            let arc: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = PI * i as f32 / 16.0;
+                    at(flip(8.0 + 4.5 * a.cos()), 9.5 - 4.5 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+            line(&[at(flip(12.5), 9.5), at(flip(12.5), 12.5)]);
+            line(&[at(flip(1.5), 7.5), at(flip(3.5), 9.8), at(flip(5.5), 7.5)]);
         }
         Icon::Document => {
             line(&[at(10.0, 1.5), at(3.5, 1.5), at(3.5, 14.5), at(12.5, 14.5), at(12.5, 4.0), at(10.0, 1.5)]);

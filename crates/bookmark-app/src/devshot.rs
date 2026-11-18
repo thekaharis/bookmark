@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! BOOKMARK_SHOT=out.ppm BOOKMARK_THEME=light BOOKMARK_PAGE=20 \
-//! BOOKMARK_TAB=info BOOKMARK_DIALOG=merge|split|recent|help BOOKMARK_PREFIX=K|Q|O \
+//! BOOKMARK_TAB=info|markup BOOKMARK_TOOL=highlight|pen|eraser BOOKMARK_DIALOG=merge|split|recent|help BOOKMARK_PREFIX=K|Q|O \
 //! BOOKMARK_ACTIVE=2 BOOKMARK_DATA_DIR=/tmp/x bookmark a.pdf b.pdf
 //! ```
 //! Used to review the UI without driving it by hand. Inert unless
@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Theme};
 
+use crate::markup::Tool;
 use crate::viewer::SideTab;
 
 pub struct DevShot {
@@ -21,6 +22,7 @@ pub struct DevShot {
     /// One-based index of the tab to activate.
     pub active: Option<usize>,
     pub tab: Option<SideTab>,
+    pub tool: Option<Tool>,
     pub dialog: Option<String>,
     /// Start with a WordStar prefix pending (K, Q or O) to show its menu.
     pub prefix: Option<crate::keys::Prefix>,
@@ -37,7 +39,17 @@ impl DevShot {
             theme: var("BOOKMARK_THEME").map(|t| if t == "light" { Theme::Light } else { Theme::Dark }),
             page: var("BOOKMARK_PAGE").and_then(|p| p.parse().ok()),
             active: var("BOOKMARK_ACTIVE").and_then(|p| p.parse().ok()),
-            tab: var("BOOKMARK_TAB").map(|t| if t == "info" { SideTab::Info } else { SideTab::Contents }),
+            tab: var("BOOKMARK_TAB").map(|t| match t.as_str() {
+                "info" => SideTab::Info,
+                "markup" => SideTab::Markup,
+                _ => SideTab::Contents,
+            }),
+            tool: var("BOOKMARK_TOOL").map(|t| match t.as_str() {
+                "highlight" => Tool::Highlight,
+                "pen" => Tool::Pen,
+                "eraser" => Tool::Eraser,
+                _ => Tool::Select,
+            }),
             dialog: var("BOOKMARK_DIALOG"),
             prefix: var("BOOKMARK_PREFIX").and_then(|p| match p.as_str() {
                 "K" => Some(crate::keys::Prefix::K),

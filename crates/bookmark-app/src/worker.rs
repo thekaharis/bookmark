@@ -9,6 +9,9 @@
 //! from a channel. Posting a new list *replaces* the old one, so pages that
 //! scrolled out of view, or belong to a tab you switched away from, are simply
 //! never rendered.
+//!
+//! Edits (highlights, drawings, deletes, undo, save) run here too, in the order
+//! they were made, before any rendering.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bookmark_core::{Doc, Metadata, OutlineItem, PageSize};
+use bookmark_core::{Annot, Doc, Metadata, OutlineItem, PageSize, Point, Quad};
 use eframe::egui;
 
 /// Identifies an open document. Assigned by the UI, one per tab.
@@ -30,26 +33,62 @@ pub struct Job {
     pub scale: f32,
 }
 
+pub enum Edit {
+    Highlight { page: usize, quads: Vec<Quad>, color: [f32; 3] },
+    Ink { page: usize, strokes: Vec<Vec<Point>>, color: [f32; 3], width: f32 },
+    Delete { page: usize, id: i32 },
+    Undo,
+    Redo,
+    Save,
+    SaveCopy(PathBuf),
+}
+
+/// After any edit: what the UI shows about saving and undo.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EditState {
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
 #[allow(clippy::large_enum_variant)] // Opened is sent once per document
 pub enum Event {
-    Opened { doc: DocId, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata },
+    Opened { doc: DocId, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata, annots: Vec<Annot> },
     OpenFailed { doc: DocId, error: String },
     /// Ready to upload: built here so the UI thread never touches pixels.
     Rendered { job: Job, image: egui::ColorImage },
     RenderFailed { job: Job, error: String },
+    /// A page's annotations changed: here is its new list (and its pixels are stale).
+    Annots { doc: DocId, page: usize, annots: Vec<Annot> },
+    /// Text under a highlight drag.
+    Selection { doc: DocId, page: usize, quads: Vec<Quad> },
+    Edited { doc: DocId, state: EditState },
+    /// `copy`: where a copy was written, if this was "save a copy".
+    Saved { doc: DocId, copy: Option<PathBuf>, result: Result<(), String> },
+    EditFailed { error: String },
+}
+
+pub struct SelectRequest {
+    pub doc: DocId,
+    pub page: usize,
+    pub from: Point,
+    pub to: Point,
 }
 
 #[derive(Default)]
 struct Inbox {
     open: Vec<(DocId, PathBuf)>,
     close: Vec<DocId>,
+    edits: Vec<(DocId, Edit)>,
+    /// Only the latest matters while dragging.
+    select: Option<SelectRequest>,
     jobs: Vec<Job>,
     quit: bool,
 }
 
 impl Inbox {
     fn idle(&self) -> bool {
-        self.open.is_empty() && self.close.is_empty() && self.jobs.is_empty()
+        self.open.is_empty() && self.close.is_empty() && self.edits.is_empty() && self.select.is_none() && self.jobs.is_empty()
     }
 }
 
@@ -92,7 +131,16 @@ impl Worker {
                 i.close.push(doc);
             }
             i.jobs.retain(|j| j.doc != doc);
+            i.edits.retain(|(d, _)| *d != doc);
         });
+    }
+
+    pub fn edit(&self, doc: DocId, edit: Edit) {
+        self.with_inbox(|i| i.edits.push((doc, edit)));
+    }
+
+    pub fn select(&self, request: SelectRequest) {
+        self.with_inbox(|i| i.select = Some(request));
     }
 
     /// Replace the wanted-page list. Cheap to call every frame.
@@ -117,18 +165,28 @@ impl Drop for Worker {
 
 enum Task {
     Close(Vec<DocId>),
+    Edit(DocId, Edit),
+    Select(SelectRequest),
     Open(DocId, PathBuf),
     Render(Job),
+}
+
+/// An open document plus the pages its undo/redo steps touched, so undoing
+/// re-lists only that page.
+struct Open {
+    doc: Doc,
+    undo_pages: Vec<usize>,
+    redo_pages: Vec<usize>,
 }
 
 fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Context) {
     bookmark_core::set_thread_cache_limit(bookmark_core::DEFAULT_CACHE_BYTES);
 
-    let mut docs: HashMap<DocId, Doc> = HashMap::new();
+    let mut docs: HashMap<DocId, Open> = HashMap::new();
     let (lock, cv) = &*inbox;
 
     loop {
-        // Priority: free memory first, then open (so tabs appear quickly), then render.
+        // Priority: free memory, apply edits in order, follow a drag, open, then render.
         let task = {
             let mut g = cv.wait_while(lock.lock().unwrap(), |i| !i.quit && i.idle()).unwrap();
             if g.quit {
@@ -136,6 +194,11 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             }
             if !g.close.is_empty() {
                 Task::Close(std::mem::take(&mut g.close))
+            } else if !g.edits.is_empty() {
+                let (d, e) = g.edits.remove(0);
+                Task::Edit(d, e)
+            } else if let Some(s) = g.select.take() {
+                Task::Select(s)
             } else if !g.open.is_empty() {
                 let (d, p) = g.open.remove(0);
                 Task::Open(d, p)
@@ -144,43 +207,185 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             }
         };
 
-        let event = match task {
+        let events = match task {
             Task::Close(ids) => {
                 for id in ids {
                     docs.remove(&id);
                 }
                 continue;
             }
-            Task::Open(doc, path) => match load(&path) {
-                Ok((d, sizes, outline, meta)) => {
-                    docs.insert(doc, d);
-                    Event::Opened { doc, sizes, outline, meta }
+            Task::Edit(id, edit) => match docs.get_mut(&id) {
+                Some(open) => apply(id, open, edit),
+                None => continue,
+            },
+            Task::Select(s) => {
+                let Some(open) = docs.get(&s.doc) else { continue };
+                match open.doc.select(s.page, s.from, s.to) {
+                    Ok((quads, _text)) => vec![Event::Selection { doc: s.doc, page: s.page, quads }],
+                    Err(_) => continue, // e.g. a page without text: nothing to show
                 }
-                Err(e) => Event::OpenFailed { doc, error: format!("{e:#}") },
+            }
+            Task::Open(doc, path) => match load(&path) {
+                Ok((d, sizes, outline, meta, annots)) => {
+                    docs.insert(doc, Open { doc: d, undo_pages: Vec::new(), redo_pages: Vec::new() });
+                    vec![Event::Opened { doc, sizes, outline, meta, annots }]
+                }
+                Err(e) => vec![Event::OpenFailed { doc, error: format!("{e:#}") }],
             },
             Task::Render(job) => {
-                let Some(d) = docs.get(&job.doc) else { continue };
-                match d.render(job.page, job.scale) {
+                let Some(open) = docs.get(&job.doc) else { continue };
+                match open.doc.render(job.page, job.scale) {
                     Ok(r) => {
                         let size = [r.width as usize, r.height as usize];
-                        Event::Rendered { job, image: egui::ColorImage::from_rgba_premultiplied(size, &r.rgba) }
+                        vec![Event::Rendered { job, image: egui::ColorImage::from_rgba_premultiplied(size, &r.rgba) }]
                     }
-                    Err(e) => Event::RenderFailed { job, error: format!("{e:#}") },
+                    Err(e) => vec![Event::RenderFailed { job, error: format!("{e:#}") }],
                 }
             }
         };
 
-        if tx.send(event).is_err() {
-            return; // UI is gone
+        for event in events {
+            if tx.send(event).is_err() {
+                return; // UI is gone
+            }
         }
         ctx.request_repaint();
     }
 }
 
-fn load(path: &PathBuf) -> anyhow::Result<(Doc, Vec<PageSize>, Vec<OutlineItem>, Metadata)> {
+/// Apply one edit and report what changed.
+fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
+    let Open { doc, undo_pages, redo_pages } = open;
+    let is_new = matches!(edit, Edit::Highlight { .. } | Edit::Ink { .. } | Edit::Delete { .. });
+    let changed: anyhow::Result<Option<usize>> = match edit {
+        Edit::Highlight { page, quads, color } => doc.add_highlight(page, &quads, color).map(|_| Some(page)),
+        Edit::Ink { page, strokes, color, width } => doc.add_ink(page, &strokes, color, width).map(|_| Some(page)),
+        Edit::Delete { page, id } => doc.delete_annot(page, id).map(|_| Some(page)),
+        // Undo/redo move the touched page between the two stacks.
+        Edit::Undo => Ok(doc.undo().then(|| undo_pages.pop()).flatten().inspect(|&p| redo_pages.push(p))),
+        Edit::Redo => Ok(doc.redo().then(|| redo_pages.pop()).flatten().inspect(|&p| undo_pages.push(p))),
+        Edit::Save => {
+            let result = doc.save();
+            if result.is_ok() && !doc.can_undo() {
+                // A full rewrite reopened the file, which starts a fresh history.
+                undo_pages.clear();
+                redo_pages.clear();
+            }
+            let saved = Event::Saved { doc: id, copy: None, result: result.map_err(|e| format!("{e:#}")) };
+            return vec![saved, Event::Edited { doc: id, state: edit_state(doc) }];
+        }
+        Edit::SaveCopy(dst) => {
+            let result = doc.save_copy(&dst).map_err(|e| format!("{e:#}"));
+            return vec![Event::Saved { doc: id, copy: Some(dst), result }];
+        }
+    };
+    let page = match changed {
+        Ok(page) => page,
+        Err(e) => return vec![Event::EditFailed { error: format!("{e:#}") }],
+    };
+    let mut events = Vec::new();
+    if let Some(page) = page {
+        if is_new {
+            undo_pages.push(page);
+            redo_pages.clear();
+        }
+        if let Ok(annots) = doc.annotations(page) {
+            events.push(Event::Annots { doc: id, page, annots });
+        }
+    }
+    events.push(Event::Edited { doc: id, state: edit_state(doc) });
+    events
+}
+
+fn edit_state(doc: &Doc) -> EditState {
+    EditState { dirty: doc.is_dirty(), can_undo: doc.can_undo(), can_redo: doc.can_redo() }
+}
+
+#[allow(clippy::type_complexity)]
+fn load(path: &PathBuf) -> anyhow::Result<(Doc, Vec<PageSize>, Vec<OutlineItem>, Metadata, Vec<Annot>)> {
     let doc = Doc::open(path)?;
-    let sizes = doc.page_sizes()?;
+    let (sizes, annots) = doc.page_info()?;
     let outline = doc.outline().unwrap_or_default();
     let meta = doc.metadata()?;
-    Ok((doc, sizes, outline, meta))
+    Ok((doc, sizes, outline, meta, annots))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// One-page PDF with a line of text 92 pt from the top (see bookmark-core's markup tests).
+    fn sample_pdf(path: &std::path::Path) {
+        let content = "BT /F1 24 Tf 72 700 Td (Highlight me please) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn next(w: &Worker, want: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            let e = w.events.recv_timeout(Duration::from_secs(10)).expect("worker answered");
+            if want(&e) {
+                return e;
+            }
+        }
+    }
+
+    #[test]
+    fn highlight_undo_redo_save_through_the_worker() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.pdf");
+        sample_pdf(&path);
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, path.clone());
+        let Event::Opened { annots, .. } = next(&w, |e| matches!(e, Event::Opened { .. })) else { unreachable!() };
+        assert!(annots.is_empty());
+
+        // Dragging across the text: the worker answers with the quads to highlight.
+        w.select(SelectRequest { doc: 1, page: 0, from: (70.0, 85.0), to: (400.0, 85.0) });
+        let Event::Selection { quads, .. } = next(&w, |e| matches!(e, Event::Selection { .. })) else { unreachable!() };
+        assert!(!quads.is_empty());
+
+        w.edit(1, Edit::Highlight { page: 0, quads, color: [1.0, 0.86, 0.36] });
+        let Event::Annots { annots, .. } = next(&w, |e| matches!(e, Event::Annots { .. })) else { unreachable!() };
+        assert_eq!(annots.len(), 1);
+        let Event::Edited { state, .. } = next(&w, |e| matches!(e, Event::Edited { .. })) else { unreachable!() };
+        assert_eq!(state, EditState { dirty: true, can_undo: true, can_redo: false });
+
+        w.edit(1, Edit::Undo);
+        let Event::Annots { annots, page, .. } = next(&w, |e| matches!(e, Event::Annots { .. })) else { unreachable!() };
+        assert_eq!((page, annots.len()), (0, 0), "undo re-lists the page it touched");
+        w.edit(1, Edit::Redo);
+        let Event::Annots { annots, .. } = next(&w, |e| matches!(e, Event::Annots { .. })) else { unreachable!() };
+        assert_eq!(annots.len(), 1);
+
+        w.edit(1, Edit::Save);
+        let Event::Saved { result, copy, .. } = next(&w, |e| matches!(e, Event::Saved { .. })) else { unreachable!() };
+        assert!(result.is_ok() && copy.is_none());
+        let Event::Edited { state, .. } = next(&w, |e| matches!(e, Event::Edited { .. })) else { unreachable!() };
+        assert!(!state.dirty);
+        drop(w);
+        assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().1.len(), 1, "the highlight is in the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -76,9 +76,21 @@ pub enum Cmd {
     SetMarker(u8),
     Open,
     Recent,
+    Save,
     SaveCopy,
+    /// Save if needed, then close (WordStar ^K D: "done").
+    SaveClose,
+    /// Close without saving (WordStar ^K Q: "abandon").
+    Abandon,
     CloseTab,
     Quit,
+    Undo,
+    Redo,
+    ToolSelect,
+    ToolHighlight,
+    ToolPen,
+    ToolEraser,
+    ShowMarkup,
     Merge,
     Split,
     NextTab,
@@ -163,11 +175,12 @@ pub enum Group {
     File,
     View,
     Tabs,
+    Markup,
     Help,
 }
 
 impl Group {
-    pub const ALL: [Group; 6] = [Group::Scroll, Group::Quick, Group::File, Group::Tabs, Group::View, Group::Help];
+    pub const ALL: [Group; 7] = [Group::Scroll, Group::Quick, Group::File, Group::Tabs, Group::View, Group::Markup, Group::Help];
     pub fn title(self) -> &'static str {
         match self {
             Group::Scroll => "Scroll & turn pages",
@@ -175,6 +188,7 @@ impl Group {
             Group::File => "Files & markers  ^K",
             Group::View => "Onscreen  ^O",
             Group::Tabs => "Tabs",
+            Group::Markup => "Highlight & draw",
             Group::Help => "Help",
         }
     }
@@ -247,15 +261,18 @@ pub static BINDINGS: &[Binding] = &[
     // --- ^K files & markers.
     pk(P::K, Key::O, C::Open, "Find & open a PDF…", G::File),
     pk(P::K, Key::F, C::Recent, "Recent files…", G::File),
-    pk(P::K, Key::S, C::SaveCopy, "Save a copy…", G::File),
-    pk(P::K, Key::D, C::CloseTab, "Close document", G::File),
+    pk(P::K, Key::S, C::Save, "Save", G::File),
+    pk(P::K, Key::A, C::SaveCopy, "Save a copy…", G::File),
+    pk(P::K, Key::D, C::SaveClose, "Save & close", G::File),
+    pk(P::K, Key::Q, C::Abandon, "Close without saving", G::File),
     pk(P::K, Key::R, C::Merge, "Merge PDFs (read in)…", G::File),
     pk(P::K, Key::W, C::Split, "Split pages (write out)…", G::File),
     pk(P::K, Key::X, C::Quit, "Quit Bookmark", G::File),
     Binding { prefix: Some(P::K), mods: Mods::None, key: KeySpec::Digit, cmd: C::SetMarker(0), label: "Set marker 0–9 here", group: G::File, primary: true },
     alt(Mods::Cmd, Key::O, C::Open, "Find & open a PDF…", G::File),
     alt(Mods::CmdShift, Key::O, C::Recent, "Recent files…", G::File),
-    alt(Mods::Cmd, Key::S, C::SaveCopy, "Save a copy…", G::File),
+    alt(Mods::Cmd, Key::S, C::Save, "Save", G::File),
+    alt(Mods::CmdShift, Key::S, C::SaveCopy, "Save a copy…", G::File),
     alt(Mods::Cmd, Key::W, C::CloseTab, "Close document", G::File),
     // --- Tabs.
     ctrl(Key::N, C::NextTab, "Next tab", G::Tabs),
@@ -280,6 +297,15 @@ pub static BINDINGS: &[Binding] = &[
     alt(Mods::Cmd, Key::Num0, C::FitWidth, "Fit width", G::View),
     alt(Mods::Cmd, Key::B, C::ToggleSidebar, "Show / hide sidebar", G::View),
     alt(Mods::CmdShift, Key::B, C::ToggleTabs, "Show / hide tabs", G::View),
+    // --- Highlight & draw.
+    b(None, Mods::None, Key::V, C::ToolSelect, "Select tool", G::Markup, true),
+    b(None, Mods::None, Key::H, C::ToolHighlight, "Highlight tool", G::Markup, true),
+    b(None, Mods::None, Key::P, C::ToolPen, "Draw tool", G::Markup, true),
+    b(None, Mods::None, Key::E, C::ToolEraser, "Eraser", G::Markup, true),
+    ctrl(Key::U, C::Undo, "Undo", G::Markup),
+    alt(Mods::Cmd, Key::Z, C::Undo, "Undo", G::Markup),
+    b(None, Mods::CmdShift, Key::Z, C::Redo, "Redo", G::Markup, true),
+    pk(P::O, Key::M, C::ShowMarkup, "Highlight & draw panel", G::View),
     // --- Help.
     ctrl(Key::J, C::Help, "Keyboard shortcuts", G::Help),
     alt(Mods::Cmd, Key::Slash, C::Help, "Keyboard shortcuts", G::Help),
@@ -553,7 +579,7 @@ pub fn help_ui(ui: &mut Ui, p: &Palette) {
     };
 
     // Three balanced columns: movement · document navigation · files and view.
-    let columns: [&[Group]; 3] = [&[Group::Scroll, Group::Tabs, Group::Help], &[Group::Quick], &[Group::File, Group::View]];
+    let columns: [&[Group]; 3] = [&[Group::Scroll, Group::Tabs, Group::Help], &[Group::Quick, Group::Markup], &[Group::File, Group::View]];
     let max_h = ui.ctx().content_rect().height() - 200.0;
     egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
         ui.columns(3, |cols| {

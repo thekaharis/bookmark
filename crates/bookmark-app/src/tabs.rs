@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use bookmark_core::{Metadata, OutlineItem, PageSize};
+use bookmark_core::{Annot, Metadata, OutlineItem, PageSize};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon};
@@ -12,7 +12,7 @@ use crate::recent::{Markers, Pos};
 use crate::theme::{self, Palette};
 use crate::keys::{Cmd, hint};
 use crate::widgets::cmd_button;
-use crate::worker::DocId;
+use crate::worker::{DocId, EditState};
 
 /// Space between pages, and around the whole stack of pages.
 const GAP: f32 = 16.0;
@@ -125,6 +125,11 @@ pub struct Tab {
     pub back: Vec<Pos>,
     /// A jump waiting for the page layout (resolved by the canvas before scrolling).
     pub pending_jump: Option<(usize, Option<f32>)>,
+
+    /// Highlights, drawings and other annotations, as last reported by the worker.
+    pub annots: Vec<Annot>,
+    /// Unsaved changes and undo/redo availability.
+    pub edit: EditState,
 }
 
 impl Tab {
@@ -148,6 +153,8 @@ impl Tab {
             markers: [None; 10],
             back: Vec::new(),
             pending_jump: None,
+            annots: Vec::new(),
+            edit: EditState::default(),
         }
     }
 
@@ -381,6 +388,10 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
 
             let icon_rect = icons::square(pos2(rect.min.x + 20.0, rect.center().y), 16.0);
             icons::paint(painter, Icon::Document, icon_rect, if is_active { p.text } else { p.muted });
+            if tab.edit.dirty {
+                // Unsaved highlights or drawings.
+                painter.circle(icon_rect.right_top() + vec2(-1.0, 2.0), 3.5, p.accent, Stroke::new(1.5, if bg == Color32::TRANSPARENT { p.pane } else { bg }));
+            }
 
             let text_x = rect.min.x + 36.0;
             let right = if show_close { close_rect.min.x - 4.0 } else { rect.max.x - 10.0 };
@@ -411,6 +422,7 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
             if resp.hovered() {
                 let tip = match &tab.state {
                     DocState::Failed(e) => format!("{}\n\n{e}", tab.path.display()),
+                    _ if tab.edit.dirty => format!("{}\n\nUnsaved changes", tab.path.display()),
                     _ => tab.path.display().to_string(),
                 };
                 resp.on_hover_text_at_pointer(tip);
@@ -446,7 +458,7 @@ mod tests {
 
     /// A 20-page document: chapters on pages 0, 10; sections on 3, 6, 13.
     fn tab_at(page: usize) -> Tab {
-        let sizes = vec![PageSize { width: 600.0, height: 800.0 }; 20];
+        let sizes = vec![PageSize { width: 600.0, height: 800.0, ..Default::default() }; 20];
         let outline = vec![item("Ch 1", 0, 0), item("1.1", 1, 3), item("1.2", 1, 6), item("Ch 2", 0, 10), item("2.1", 1, 13)];
         let mut doc = OpenDoc::new(sizes, outline, Metadata::default());
         doc.relayout(1.0);

@@ -29,13 +29,14 @@ use eframe::egui::{
 use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Keys};
+use crate::markup::{Markup, PageGeom, Request, SidebarAction, Tool};
 use crate::finder::{Finder, FinderAction, Scope};
 use crate::recent::RecentStore;
 use crate::tabs::{self, DocState, OpenDoc, Tab, TabAction};
 use crate::theme::{self, GUTTER, Palette, RADIUS_PAGE, RADIUS_PANE, TITLEBAR_H, TRAFFIC_LIGHTS_W};
 use crate::tools::{MergeDialog, SplitDialog};
 use crate::widgets::{self, TREE_ROW_H, TreeRow, cmd_button, icon_button};
-use crate::worker::{DocId, Event, Job, Worker};
+use crate::worker::{DocId, Edit, Event, Job, Worker};
 
 /// Pages rendered ahead/behind the viewport so scrolling doesn't flash blanks.
 const PREFETCH: usize = 1;
@@ -57,6 +58,13 @@ struct PageTex {
 pub enum SideTab {
     Contents,
     Info,
+    Markup,
+}
+
+/// A question about unsaved highlights and drawings.
+enum Confirm {
+    Close(DocId),
+    Quit,
 }
 
 struct Toast {
@@ -98,6 +106,15 @@ pub struct Viewer {
     status_tx: Sender<String>,
     status_rx: Receiver<String>,
 
+    markup: Markup,
+    confirm: Option<Confirm>,
+    /// Tabs to close once their save succeeds (from "Save" in a close prompt, or ^K D).
+    close_after_save: Vec<DocId>,
+    /// Quit once these documents have saved.
+    quit_after_save: Option<Vec<DocId>>,
+    /// Closing for real: don't ask again.
+    quitting: bool,
+
     shot: Option<DevShot>,
 }
 
@@ -134,6 +151,11 @@ impl Viewer {
             toasts: Vec::new(),
             status_tx,
             status_rx,
+            markup: Markup::default(),
+            confirm: None,
+            close_after_save: Vec::new(),
+            quit_after_save: None,
+            quitting: false,
             shot,
         };
         if let Some(tab) = v.shot.as_ref().and_then(|s| s.tab) {
@@ -141,6 +163,9 @@ impl Viewer {
         }
         if let Some(prefix) = v.shot.as_ref().and_then(|s| s.prefix) {
             v.keys.set_pending(prefix);
+        }
+        if let Some(tool) = v.shot.as_ref().and_then(|s| s.tool) {
+            v.markup.tool = tool;
         }
         v.open_paths(initial);
         v
@@ -191,6 +216,30 @@ impl Viewer {
         }
     }
 
+    /// Close a tab, asking first if it has unsaved highlights or drawings.
+    fn request_close(&mut self, id: DocId) {
+        if self.tabs.iter().any(|t| t.id == id && t.edit.dirty) {
+            self.confirm = Some(Confirm::Close(id));
+        } else {
+            self.close_tab(id);
+        }
+    }
+
+    /// Quit, asking first if anything is unsaved.
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.tabs.iter().any(|t| t.edit.dirty) {
+            self.confirm = Some(Confirm::Quit);
+        } else {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn save(&self, id: DocId) {
+        self.worker.edit(id, Edit::Save);
+    }
+
+    /// Close without asking (unsaved changes are dropped).
     fn close_tab(&mut self, id: DocId) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.remember_tab(i);
@@ -224,7 +273,7 @@ impl Viewer {
 
     /// A modal dialog owns the keyboard and covers the page controls.
     fn dialog_open(&self) -> bool {
-        self.merge.open || self.split.open || self.finder.open || self.help_open
+        self.merge.open || self.split.open || self.finder.open || self.help_open || self.confirm.is_some()
     }
 
     fn toast(&mut self, ctx: &egui::Context, text: String) {
@@ -237,9 +286,10 @@ impl Viewer {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.worker.events.try_recv() {
             match ev {
-                Event::Opened { doc, sizes, outline, meta } => {
+                Event::Opened { doc, sizes, outline, meta, annots } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         let pages = sizes.len();
+                        t.annots = annots;
                         t.state = DocState::Ready(OpenDoc::new(sizes, outline, meta));
                         t.pending_scroll = Some(Vec2::ZERO);
                         // Pick up where you left off, with your markers.
@@ -278,6 +328,46 @@ impl Viewer {
                         }
                     }
                 }
+                Event::Annots { doc, page, annots } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        t.annots.retain(|a| a.page != page);
+                        t.annots.extend(annots);
+                    }
+                    if self.textures_for == Some(doc)
+                        && let Some(t) = self.textures.get_mut(&page)
+                    {
+                        t.scale = -1.0; // stale: re-render, keep showing the old pixels meanwhile
+                    }
+                }
+                Event::Selection { doc, page, quads } => self.markup.selection_arrived(doc, page, quads),
+                Event::Edited { doc, state } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        t.edit = state;
+                    }
+                }
+                Event::Saved { doc, result, copy } => match (result, copy) {
+                    (Ok(()), Some(dst)) => self.toast(ctx, format!("Saved a copy as {}", tabs::file_name(&dst))),
+                    (Ok(()), None) => {
+                        if let Some(i) = self.close_after_save.iter().position(|&d| d == doc) {
+                            self.close_after_save.remove(i);
+                            self.close_tab(doc);
+                        }
+                        if let Some(waiting) = &mut self.quit_after_save {
+                            waiting.retain(|&d| d != doc);
+                            if waiting.is_empty() {
+                                self.quitting = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                    }
+                    (Err(e), _) => {
+                        // Don't close or quit on a failed save: the changes would be lost.
+                        self.close_after_save.retain(|&d| d != doc);
+                        self.quit_after_save = None;
+                        self.toast(ctx, format!("Error: couldn't save: {e}"));
+                    }
+                },
+                Event::EditFailed { error } => self.toast(ctx, format!("Error: {error}")),
                 Event::RenderFailed { job, error } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == job.doc) {
                         t.failed_pages.insert(job.page);
@@ -328,13 +418,33 @@ impl Viewer {
         match cmd {
             Cmd::Open => self.finder.show_scope(Scope::All, &self.recent, ctx),
             Cmd::Recent => self.finder.show_scope(Scope::Recent, &self.recent, ctx),
-            Cmd::SaveCopy => self.save_copy(ctx),
-            Cmd::CloseTab => {
-                if let Some(id) = self.active {
-                    self.close_tab(id);
+            Cmd::SaveCopy => self.save_copy(),
+            Cmd::Save | Cmd::SaveClose | Cmd::Abandon | Cmd::CloseTab | Cmd::Undo | Cmd::Redo => {
+                let Some(tab) = self.tab() else { return };
+                let (id, state) = (tab.id, tab.edit);
+                match cmd {
+                    Cmd::Save if state.dirty => self.save(id),
+                    Cmd::Save => self.toast(ctx, "No unsaved changes".into()),
+                    Cmd::SaveClose if state.dirty => {
+                        self.close_after_save.push(id);
+                        self.save(id);
+                    }
+                    Cmd::SaveClose | Cmd::Abandon => self.close_tab(id),
+                    Cmd::CloseTab => self.request_close(id),
+                    Cmd::Undo if state.can_undo => self.worker.edit(id, Edit::Undo),
+                    Cmd::Redo if state.can_redo => self.worker.edit(id, Edit::Redo),
+                    _ => {}
                 }
             }
-            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::Quit => self.request_quit(ctx),
+            Cmd::ToolSelect => self.markup.tool = Tool::Select,
+            Cmd::ToolHighlight => self.markup.tool = Tool::Highlight,
+            Cmd::ToolPen => self.markup.tool = Tool::Pen,
+            Cmd::ToolEraser => self.markup.tool = Tool::Eraser,
+            Cmd::ShowMarkup => {
+                self.sidebar_open = true;
+                self.side_tab = SideTab::Markup;
+            }
             Cmd::Merge => self.open_merge(),
             Cmd::Split => self.split.open = self.tab().is_some_and(|t| t.doc().is_some()),
             Cmd::NextTab => self.cycle_tab(1),
@@ -370,22 +480,14 @@ impl Viewer {
         }
     }
 
-    fn save_copy(&mut self, ctx: &egui::Context) {
+    /// Write the document, with any edits, to a new file.
+    fn save_copy(&mut self) {
         let Some(tab) = self.tab() else { return };
-        let src = tab.path.clone();
-        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(dst) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem} copy.pdf")).save_file() else {
-            return;
-        };
-        let (tx, ctx) = (self.status_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let msg = match std::fs::copy(&src, &dst) {
-                Ok(_) => format!("Saved a copy as {}", tabs::file_name(&dst)),
-                Err(e) => format!("Error: couldn't save a copy: {e}"),
-            };
-            let _ = tx.send(msg);
-            ctx.request_repaint();
-        });
+        let stem = tab.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = tab.id;
+        if let Some(dst) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem} copy.pdf")).save_file() {
+            self.worker.edit(id, Edit::SaveCopy(dst));
+        }
     }
 
     // --------------------------------------------------------------- title bar
@@ -457,7 +559,7 @@ impl Viewer {
 
     fn sidebar_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut side = self.side_tab;
-        widgets::segmented(ui, &mut side, &[(SideTab::Contents, "Contents"), (SideTab::Info, "Info")]);
+        widgets::segmented(ui, &mut side, &[(SideTab::Contents, "Contents"), (SideTab::Info, "Info"), (SideTab::Markup, "Markup")]);
         self.side_tab = side;
         ui.add_space(6.0);
 
@@ -468,12 +570,21 @@ impl Viewer {
             ui.label(RichText::new("No document").color(p.faint));
             return;
         };
-        let tab = &mut self.tabs[i];
+        let Viewer { tabs, markup, worker, focus_filter, .. } = self;
+        let tab = &mut tabs[i];
         if tab.doc().is_none() {
             return;
         }
         match side {
-            SideTab::Contents => contents_ui(ui, p, tab, &mut self.focus_filter),
+            SideTab::Markup => match markup.sidebar(ui, p, tab.id, &tab.annots, tab.edit) {
+                Some(SidebarAction::Jump { page, top }) => {
+                    let y0 = tab.doc().and_then(|d| d.sizes.get(page)).map_or(0.0, |s| s.y0);
+                    tab.leap_to(page, Some((top - y0 - 24.0).max(0.0)));
+                }
+                Some(SidebarAction::Edit(edit)) => worker.edit(tab.id, edit),
+                None => {}
+            },
+            SideTab::Contents => contents_ui(ui, p, tab, focus_filter),
             SideTab::Info => info_ui(ui, p, tab, cached, tex_bytes, open_tabs),
         }
     }
@@ -527,7 +638,7 @@ impl Viewer {
         let ppp = ui.ctx().pixels_per_point();
         let avail = ui.available_size();
         let Some(i) = self.active_idx() else { return };
-        let Viewer { tabs, textures, textures_for, worker, idle, .. } = self;
+        let Viewer { tabs, textures, textures_for, worker, idle, markup, .. } = self;
         let tab = &mut tabs[i];
         if *textures_for != Some(tab.id) {
             // Switched tabs: free the previous tab's pages.
@@ -546,7 +657,9 @@ impl Viewer {
 
         let shadow = Shadow { offset: [0, 2], blur: 14, spread: 0, color: p.shadow };
         let tex_ref = &*textures;
+        let (tab_id, annots) = (tab.id, &tab.annots);
         let out = area.show_viewport(ui, |ui, vp| {
+            let mut geoms = Vec::new();
             let content = vec2(doc.content.x.max(vp.width()), doc.content.y);
             ui.set_min_size(content);
             let origin = ui.max_rect().min;
@@ -575,11 +688,20 @@ impl Viewer {
                         marker_badge(painter, badge, d, p);
                     }
                 }
+                geoms.push(PageGeom { page: i, rect, origin: (s.x0, s.y0), zoom });
             }
-            (first, last, vp)
+            // Highlight / draw / erase / select on the visible pages.
+            let requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, p);
+            (first, last, vp, requests)
         });
 
-        let (first, last, vp) = out.inner;
+        let (first, last, vp, requests) = out.inner;
+        for r in requests {
+            match r {
+                Request::Select(s) => worker.select(s),
+                Request::Edit(doc, edit) => worker.edit(doc, edit),
+            }
+        }
         tab.scroll = out.state.clamped_offset();
         tab.max_scroll = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
         tab.current_page = doc.page_at(vp.min.y + vp.height() * 0.3);
@@ -707,7 +829,7 @@ impl Viewer {
     fn tab_strip_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         match tabs::strip(ui, p, &self.tabs, self.active) {
             Some(TabAction::Activate(id)) => self.active = Some(id),
-            Some(TabAction::Close(id)) => self.close_tab(id),
+            Some(TabAction::Close(id)) => self.request_close(id),
             Some(TabAction::Move { from, to }) => {
                 let t = self.tabs.remove(from);
                 self.tabs.insert(to, t);
@@ -879,6 +1001,11 @@ impl eframe::App for Viewer {
         let p = theme::palette(&ctx);
         self.handle_events(&ctx);
         self.handle_input(&ctx);
+        // The window's close button or ⌘Q: ask about unsaved changes first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tabs.iter().any(|t| t.edit.dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Confirm::Quit);
+        }
 
         egui::Panel::top("titlebar")
             .exact_size(TITLEBAR_H)
@@ -942,6 +1069,7 @@ impl eframe::App for Viewer {
         if self.help_open {
             self.help_open = help_modal(&ctx, &p);
         }
+        self.confirm_ui(&ctx, &p);
 
         // Keep reading positions on disk, at most every few seconds.
         if let Some(i) = self.active_idx() {
@@ -966,6 +1094,73 @@ impl eframe::App for Viewer {
 }
 
 impl Viewer {
+    /// "Save changes?" before closing a tab or quitting with unsaved edits.
+    fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(confirm) = &self.confirm else { return };
+        let dirty: Vec<DocId> = self.tabs.iter().filter(|t| t.edit.dirty).map(|t| t.id).collect();
+        let (title, body, save_label, discard_label) = match confirm {
+            Confirm::Close(id) => {
+                let name = self.tabs.iter().find(|t| t.id == *id).map(|t| t.name()).unwrap_or_default();
+                (format!("Save changes to {name}?"), "Your highlights and drawings will be lost if you don't save them.".to_owned(), "Save", "Don't save")
+            }
+            Confirm::Quit => {
+                let n = dirty.len();
+                let what = if n == 1 { "1 document has".to_owned() } else { format!("{n} documents have") };
+                (format!("{what} unsaved changes"), "Save them before quitting?".to_owned(), "Save & quit", "Quit without saving")
+            }
+        };
+        #[derive(PartialEq)]
+        enum Choice {
+            Save,
+            Discard,
+            Cancel,
+        }
+        let mut choice = None;
+        let modal = egui::Modal::new(Id::unique("confirm")).frame(widgets::modal_frame(p, 18)).backdrop_color(widgets::backdrop(p));
+        let resp = modal.show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new(&title).font(theme::medium(14.0)).color(p.text));
+            ui.add_space(4.0);
+            ui.label(RichText::new(&body).color(p.muted));
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, discard_label, false).clicked() {
+                    choice = Some(Choice::Discard);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(ui, save_label, true).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        choice = Some(Choice::Save);
+                    }
+                    if widgets::button(ui, "Cancel", false).clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                });
+            });
+        });
+        if resp.should_close() && choice.is_none() {
+            choice = Some(Choice::Cancel);
+        }
+        let Some(choice) = choice else { return };
+        match (self.confirm.take().unwrap(), choice) {
+            (_, Choice::Cancel) => {}
+            (Confirm::Close(id), Choice::Save) => {
+                self.close_after_save.push(id);
+                self.save(id);
+            }
+            (Confirm::Close(id), Choice::Discard) => self.close_tab(id),
+            (Confirm::Quit, Choice::Save) => {
+                for &id in &dirty {
+                    self.save(id);
+                }
+                self.quit_after_save = Some(dirty);
+            }
+            (Confirm::Quit, Choice::Discard) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     /// Steps the dev screenshot harness (see devshot.rs).
     fn drive_shot(&mut self, ctx: &egui::Context, mut shot: DevShot) -> DevShot {
         let loading = self.tabs.iter().any(|t| matches!(t.state, DocState::Loading));

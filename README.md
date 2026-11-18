@@ -41,13 +41,17 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `^Q E` `^Q X` · `^Q S` `^Q D` | previous / next section · previous / next chapter |
 | `^Q I` · `^Q F` · `^Q P` | go to page · find in contents · back to previous position |
 | `^K 0–9` · `^Q 0–9` | set marker · jump to marker (saved per file) |
-| `^K O` `^K F` `^K S` `^K D` `^K X` | find & open any PDF · recent files · save a copy · close · quit |
+| `^K O` `^K F` `^K S` `^K A` | find & open any PDF · recent files · save · save a copy |
+| `^K D` `^K Q` `^K X` | save & close · close without saving · quit |
+| `V` `H` `P` `E` · `^U` / ⌘Z · ⌘⇧Z | select / highlight / draw / erase tool · undo · redo |
 | `^K R` · `^K W` | merge PDFs · split pages |
 | `^N` `^P` | next / previous tab |
 | `^O =` `^O −` `^O 1` `^O W` | zoom in / out / 100% / fit width |
 | `^O B` `^O T` `^O C` `^O I` `^O D` | sidebar · tabs · contents · info · dark/light |
 
 The usual macOS chords still work too (⌘O, ⌘W, ⌘⇧O, ⌘S, ⌘±, ⌘0, ⌘B, ⌘⇧B, ⌘[, ⌃Tab, ⌘1–9), as do arrows, Space, PgUp/PgDn, Home/End. Tabs can also be reordered by dragging and closed with a middle-click.
+
+**Highlighting and drawing.** The *Markup* tab in the sidebar (`^O M`) holds the tools: Highlight (drag across text), Draw (freehand, five colours, three widths), Erase (click or drag over marks) and Select (click a mark, ⌫ deletes; Esc steps back). It lists every highlight and drawing in the document with its text; click one to jump there. Marks are standard PDF annotations, so other readers show them. Saving (`^K S`, ⌘S) appends the changes to the file; closing or quitting with unsaved marks asks first. Files inside app bundles can't be saved in place; use *Save a copy*.
 
 **Finding files.** `^K O` (or ⌘O) opens a quick finder: type a few letters and fzy-style fuzzy matching ranks your PDFs, highlighting the matched letters (`qrep` finds **Q**uarterly **Rep**ort). Tab switches between *Recent* and *All PDFs* (every PDF in your home folder, found with Spotlight; other platforms scan Documents, Downloads and Desktop). Matches in the file name beat matches in folder names, and recent files win ties. ⌘O inside the finder falls back to the system file dialog. The first time you search *All PDFs*, macOS asks whether Bookmark may access Documents, Downloads, Desktop and your cloud drives; until you allow it, Spotlight leaves those files out, and the finder names the places it can't search (click to open the right System Settings pane). macOS ties these permissions to the app's signature: set `BOOKMARK_SIGN_IDENTITY` to a stable code-signing identity when running `cargo xtask bundle` so rebuilds don't ask again.
 

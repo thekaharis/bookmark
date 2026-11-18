@@ -61,7 +61,11 @@ crates/
 - Remember last position/zoom per file; recent files.
 - Dark mode page inversion (optional).
 
-### M3: Annotate: highlight and draw
+### M3: Annotate: highlight and draw (in progress)
+- [x] Markup tab with tool modes **Select · Highlight · Pen · Eraser** (keys `V`, `H`, `P`, `E`), colours, pen widths, annotation list
+- [x] Highlight via MuPDF text selection with live preview; ink strokes simplified with RDP; erase/select by hit-testing
+- [x] Undo/redo via MuPDF's journal; incremental save (full rewrite for damaged files); unsaved-changes prompts on close/quit
+- [ ] Underline/strikeout, recolouring existing marks, moving them; text selection & copy (M2)
 - Tool modes: **Select · Highlight · Pen · Eraser** (keys `V`, `H`, `P`, `E`).
 - Highlight: build quads from `TextPage` character boxes under the drag, then `add_highlight_annotation`. Also underline and strikeout.
 - Pen: collect pointer samples in page space, simplify (Ramer–Douglas–Peucker), then `add_ink_annotation`, with colour, width and opacity.
