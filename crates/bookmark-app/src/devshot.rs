@@ -3,7 +3,7 @@
 //! ```text
 //! BOOKMARK_SHOT=out.ppm BOOKMARK_THEME=light BOOKMARK_PAGE=20 \
 //! BOOKMARK_TAB=info|markup BOOKMARK_TOOL=highlight|pen|eraser BOOKMARK_DIALOG=merge|split|recent|help BOOKMARK_PREFIX=K|Q|O \
-//! BOOKMARK_ACTIVE=2 BOOKMARK_DATA_DIR=/tmp/x bookmark a.pdf b.pdf
+//! BOOKMARK_DIRTY=1 BOOKMARK_ACTIVE=2 BOOKMARK_DATA_DIR=/tmp/x bookmark a.pdf b.pdf
 //! ```
 //! Used to review the UI without driving it by hand. Inert unless
 //! `BOOKMARK_SHOT` is set.

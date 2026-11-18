@@ -50,10 +50,20 @@ fn icon_impl(ui: &mut Ui, icon: Icon, on: bool, tip: impl FnOnce() -> String) ->
 
 /// Text button. `primary` gets the accent fill; otherwise it is a ghost button.
 pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
+    button_sized(ui, label, primary, 28.0, 12.0)
+}
+
+/// Compact text button, as tall as an icon button, for toolbars and strips.
+pub fn small_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
+    button_sized(ui, label, primary, 26.0, 10.0)
+}
+
+/// `pad`: horizontal padding on each side. Text is always 12 pt.
+fn button_sized(ui: &mut Ui, label: &str, primary: bool, height: f32, pad: f32) -> Response {
     let p = theme::palette(ui.ctx());
     let font = theme::mono(12.0);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let size = vec2(galley.size().x + 24.0, 28.0);
+    let size = vec2(galley.size().x + 2.0 * pad, height);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(if ui.is_enabled() { CursorIcon::PointingHand } else { CursorIcon::NotAllowed });
     if ui.is_rect_visible(rect) {

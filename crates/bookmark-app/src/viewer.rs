@@ -1177,6 +1177,10 @@ impl Viewer {
             }
             return shot;
         }
+        if ready && std::env::var_os("BOOKMARK_DIRTY").is_some() && let Some(t) = self.tab_mut() {
+            t.edit.dirty = true; // show the unsaved state (screenshots only)
+            t.edit.can_undo = true;
+        }
         if ready && let Some(d) = shot.dialog.take() {
             match d.as_str() {
                 "merge" => {

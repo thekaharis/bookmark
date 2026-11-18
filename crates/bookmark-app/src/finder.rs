@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Id, Key, Layout, Margin, Modifiers, RichText, Sense, Stroke, TextEdit,
+    self, Align, Align2, Color32, FontId, Frame, Id, Key, Layout, Margin, Modifiers, Rect, RichText, Sense, Stroke, TextEdit,
     TextFormat, pos2, text::LayoutJob, vec2,
 };
 
@@ -93,6 +93,8 @@ impl Item {
     }
 }
 
+const QUICK_KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+
 const ROW_H: f32 = 46.0;
 const LIST_H: f32 = 380.0;
 /// Recent files win close calls against the rest of the library
@@ -109,6 +111,8 @@ pub struct Finder {
     selected: usize,
     /// Bring the selection into view (only after keyboard moves, so mouse scrolling isn't fought).
     reveal: bool,
+    /// First row on screen last frame: ⌘1–⌘9 open the rows from here down.
+    first_visible: usize,
     scroll_y: f32,
     /// Recent files that no longer exist; checked once per opening, not every frame.
     missing: HashSet<PathBuf>,
@@ -238,6 +242,14 @@ impl Finder {
             {
                 action = Some(FinderAction::Remove(it.path.clone()));
             }
+            // ⌘1–⌘9 open the numbered rows. (Plain digits stay in the search box: "2026", "q3".)
+            for (n, key) in QUICK_KEYS.iter().enumerate() {
+                if i.consume_key(Modifiers::COMMAND, *key)
+                    && let Some(&k) = self.ranked.get(self.first_visible + n)
+                {
+                    action = Some(FinderAction::Open(self.items[k].path.clone()));
+                }
+            }
             toggle_scope = i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::SHIFT, Key::Tab);
             if i.consume_key(Modifiers::COMMAND, Key::O) {
                 action = Some(FinderAction::Browse);
@@ -346,8 +358,11 @@ impl Finder {
         let mut action = None;
         let out = area.show_rows(ui, ROW_H, self.ranked.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            self.first_visible = range.start;
             for n in range {
                 let it = &self.items[self.ranked[n]];
+                // ⌘1–⌘9 for the first nine rows on screen.
+                let quick = Some(n - self.first_visible).filter(|&k| k < QUICK_KEYS.len()).map(|k| format!("⌘{}", k + 1));
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
@@ -380,11 +395,19 @@ impl Finder {
                 let dir_end = split.saturating_sub(1); // without the trailing '/'
                 let (prefix, dir_start) = if dir_end > fits { ("…", dir_end + 1 - fits) } else { ("", 0) };
                 let dir = highlighted(prefix, &it.display, dir_start..dir_end, &hits, dir_font, p.faint, p.accent);
-                let painter = ui.painter().with_clip_rect(clip);
                 let name = ui.fonts_mut(|f| f.layout_job(name));
                 let dir = ui.fonts_mut(|f| f.layout_job(dir));
-                painter.galley(pos2(x, rect.center().y - 8.0 - name.size().y / 2.0), name, name_color);
-                painter.galley(pos2(x, rect.center().y + 9.0 - dir.size().y / 2.0), dir, p.faint);
+                // Leave room after the name for its key cap.
+                let name_clip = if quick.is_some() { clip.with_max_x(clip.max.x - 36.0) } else { clip };
+                let name_y = rect.center().y - 8.0;
+                let name_end = (x + name.size().x).min(name_clip.max.x);
+                ui.painter().with_clip_rect(name_clip).galley(pos2(x, name_y - name.size().y / 2.0), name, name_color);
+                ui.painter().with_clip_rect(clip).galley(pos2(x, rect.center().y + 9.0 - dir.size().y / 2.0), dir, p.faint);
+                if let Some(label) = quick {
+                    let cap = Rect::from_min_size(pos2(name_end + 8.0, name_y - 8.0), vec2(26.0, 16.0));
+                    ui.painter().rect(cap, 4, if sel { p.pane } else { p.hover }, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    ui.painter().text(cap.center(), Align2::CENTER_CENTER, label, theme::mono(10.0), if sel { p.muted } else { p.faint });
+                }
 
                 // Right column: status, and where you left off.
                 let rx = rect.max.x - 12.0;
@@ -413,7 +436,7 @@ impl Finder {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(6.0);
-            let hints: &[(&str, &str)] = &[("↑↓", "select"), ("↵", "open"), ("tab", "recent / all"), ("⌘O", "browse"), ("^Y", "forget")];
+            let hints: &[(&str, &str)] = &[("↑↓", "select"), ("↵", "open"), ("⌘1–9", "quick open"), ("tab", "recent / all"), ("⌘O", "browse")];
             for (k, what) in hints {
                 key_cap(ui, p, k);
                 ui.label(RichText::new(*what).font(theme::mono(11.0)).color(p.faint));
@@ -711,6 +734,47 @@ mod tests {
         frame(&mut finder, vec![Event::Text("s".into())]);
         assert_eq!((finder.scope, finder.query.as_str()), (Some(Scope::Recent), "reports"));
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn command_digits_open_the_numbered_rows() {
+        use crate::recent::Recent;
+        use eframe::egui::{Context, Event, RawInput};
+        let entry = |p: &str| Recent { path: PathBuf::from(p), opened: 0, page: 0, pages: 1, markers: [None; 10] };
+        let mut store = RecentStore::default();
+        store.entries = vec![entry("/x/alpha.pdf"), entry("/x/beta.pdf"), entry("/x/gamma 2026.pdf")];
+
+        let (ctx, mut finder) = (Context::default(), Finder::default());
+        let frame = |finder: &mut Finder, events: Vec<Event>| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));
+            ctx.begin_pass(RawInput { events, screen_rect: Some(screen), ..Default::default() });
+            let action = finder.show(&ctx, &store, &[]);
+            ctx.end_pass().textures_delta.clear();
+            action
+        };
+        let cmd = |key| {
+            let m = Modifiers::COMMAND;
+            vec![
+                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m },
+                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: m },
+            ]
+        };
+
+        finder.show_scope(Scope::Recent, &store, &ctx);
+        frame(&mut finder, vec![]);
+        // Plain digits are search text, not shortcuts.
+        assert!(frame(&mut finder, vec![Event::Text("2".into())]).is_none());
+        assert_eq!(finder.query, "2");
+        frame(&mut finder, vec![]); // re-ranked at the start of the next frame
+        assert_eq!(finder.ranked.len(), 1, "only gamma 2026 matches");
+        frame(&mut finder, vec![Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        frame(&mut finder, vec![]);
+        assert_eq!(finder.query, "");
+
+        match frame(&mut finder, cmd(Key::Num2)) {
+            Some(FinderAction::Open(p)) => assert_eq!(p, PathBuf::from("/x/beta.pdf")),
+            _ => panic!("⌘2 opens the second row"),
+        }
     }
 
     /// Runs the real Spotlight query. Prints only a count and a time.

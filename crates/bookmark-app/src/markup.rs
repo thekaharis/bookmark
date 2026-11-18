@@ -391,8 +391,11 @@ impl Markup {
         ui.label(RichText::new(hint).font(theme::mono(11.0)).color(p.faint));
         ui.add_space(10.0);
 
-        // Save and undo.
-        ui.horizontal(|ui| {
+        // Save and undo: one strip, every control 26 px tall, all text 12 pt.
+        let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        ui.painter().rect(strip, RADIUS_CTRL + 2, p.canvas, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        let inner = strip.shrink2(vec2(4.0, 4.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if ui.add_enabled_ui(state.can_undo, |ui| icon_button(ui, Icon::Undo, "Undo  ^U · ⌘Z")).inner.clicked() {
                 action = Some(SidebarAction::Edit(Edit::Undo));
@@ -400,18 +403,21 @@ impl Markup {
             if ui.add_enabled_ui(state.can_redo, |ui| icon_button(ui, Icon::Redo, "Redo  ⌘⇧Z")).inner.clicked() {
                 action = Some(SidebarAction::Edit(Edit::Redo));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if state.dirty {
-                    if widgets::button(ui, "Save", true).on_hover_text("^K S · ⌘S").clicked() {
+            ui.add_space(8.0);
+            let (dot, text, color) = if state.dirty { (p.accent, "Unsaved", p.text) } else { (p.faint, "Saved", p.muted) };
+            let (r, _) = ui.allocate_exact_size(vec2(8.0, 26.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.0, dot);
+            ui.add_space(4.0);
+            ui.label(RichText::new(text).font(theme::mono(12.0)).color(color));
+            if state.dirty {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::small_button(ui, "Save", true).on_hover_text("^K S · ⌘S").clicked() {
                         action = Some(SidebarAction::Edit(Edit::Save));
                     }
-                    ui.label(RichText::new("unsaved").font(theme::mono(11.0)).color(p.muted));
-                } else {
-                    ui.label(RichText::new("saved").font(theme::mono(11.0)).color(p.faint));
-                }
-            });
+                });
+            }
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
         // Everything already marked in this document.
         let mut list: Vec<&Annot> = annots.iter().collect();
