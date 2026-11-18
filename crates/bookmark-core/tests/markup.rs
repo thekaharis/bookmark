@@ -42,9 +42,9 @@ fn highlight_draw_undo_save_reopen() {
     let path = temp("sample.pdf");
     sample_pdf(&path);
     let mut doc = Doc::open(&path).unwrap();
-    let (sizes, annots) = doc.page_info().unwrap();
-    assert_eq!(sizes.len(), 1);
-    assert!(annots.is_empty());
+    let info = doc.page_info().unwrap();
+    assert_eq!(info.sizes.len(), 1);
+    assert!(info.annots.is_empty());
     assert!(!doc.is_dirty());
 
     // Drag across the line of text (y = 792 - 700 - a bit, in top-down page space).
@@ -75,14 +75,14 @@ fn highlight_draw_undo_save_reopen() {
     assert!(!doc.is_dirty());
     drop(doc);
     let reopened = Doc::open(&path).unwrap();
-    let (_, annots) = reopened.page_info().unwrap();
+    let annots = reopened.page_info().unwrap().annots;
     assert_eq!(annots.len(), 1);
     assert_eq!(annots[0].kind, AnnotKind::Highlight);
 
     // Save a copy leaves the original alone.
     let copy = temp("copy.pdf");
     reopened.save_copy(&copy).unwrap();
-    assert_eq!(Doc::open(&copy).unwrap().page_info().unwrap().1.len(), 1);
+    assert_eq!(Doc::open(&copy).unwrap().page_info().unwrap().annots.len(), 1);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -114,5 +114,5 @@ fn damaged_files_are_rewritten_not_appended() {
     assert!(!doc.is_dirty());
     // The reopened handle still works, and the file now holds the highlight.
     assert_eq!(doc.annotations(0).unwrap().len(), 1);
-    assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().1.len(), 1);
+    assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().annots.len(), 1);
 }

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use bookmark_core::{Annot, Metadata, OutlineItem, PageSize};
+use bookmark_core::{Annot, Field, Metadata, OutlineItem, PageSize};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon};
@@ -128,6 +128,8 @@ pub struct Tab {
 
     /// Highlights, drawings and other annotations, as last reported by the worker.
     pub annots: Vec<Annot>,
+    /// Form fields, as last reported by the worker.
+    pub fields: Vec<Field>,
     /// Unsaved changes and undo/redo availability.
     pub edit: EditState,
 }
@@ -154,6 +156,7 @@ impl Tab {
             back: Vec::new(),
             pending_jump: None,
             annots: Vec::new(),
+            fields: Vec::new(),
             edit: EditState::default(),
         }
     }
@@ -351,7 +354,7 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_H), Sense::hover());
             rows.push(rect);
             let id = Id::unique(("tab", tab.id));
-            let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+            let resp = ui.interact(rect, id, Sense::CLICK | Sense::DRAG).on_hover_cursor(CursorIcon::PointingHand);
             let is_active = active == Some(tab.id);
             if resp.dragged() {
                 dragging = Some(i);
@@ -359,7 +362,7 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
 
             // Close button: visible on hover and on the active tab.
             let close_rect = Rect::from_center_size(pos2(rect.max.x - 18.0, rect.center().y), vec2(22.0, 22.0));
-            let close = ui.interact(close_rect, id.with("close"), Sense::click());
+            let close = ui.interact(close_rect, id.with("close"), Sense::CLICK);
             let close = if close.hovered() { close.on_hover_text(format!("Close  {}", hint(Cmd::CloseTab))) } else { close };
             let show_close = resp.hovered() || close.hovered() || is_active;
 

@@ -30,6 +30,8 @@ use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Keys};
 use crate::markup::{Markup, PageGeom, Request, SidebarAction, Tool};
+use bookmark_core::FieldKind;
+use crate::fill::Fill;
 use crate::finder::{Finder, FinderAction, Scope};
 use crate::recent::RecentStore;
 use crate::tabs::{self, DocState, OpenDoc, Tab, TabAction};
@@ -107,6 +109,7 @@ pub struct Viewer {
     status_rx: Receiver<String>,
 
     markup: Markup,
+    fill: Fill,
     confirm: Option<Confirm>,
     /// Tabs to close once their save succeeds (from "Save" in a close prompt, or ^K D).
     close_after_save: Vec<DocId>,
@@ -114,6 +117,7 @@ pub struct Viewer {
     quit_after_save: Option<Vec<DocId>>,
     /// Closing for real: don't ask again.
     quitting: bool,
+    fill_shot_done: bool,
 
     shot: Option<DevShot>,
 }
@@ -152,10 +156,12 @@ impl Viewer {
             status_tx,
             status_rx,
             markup: Markup::default(),
+            fill: Fill::default(),
             confirm: None,
             close_after_save: Vec::new(),
             quit_after_save: None,
             quitting: false,
+            fill_shot_done: false,
             shot,
         };
         if let Some(tab) = v.shot.as_ref().and_then(|s| s.tab) {
@@ -286,11 +292,12 @@ impl Viewer {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.worker.events.try_recv() {
             match ev {
-                Event::Opened { doc, sizes, outline, meta, annots } => {
+                Event::Opened { doc, info, outline, meta } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
-                        let pages = sizes.len();
-                        t.annots = annots;
-                        t.state = DocState::Ready(OpenDoc::new(sizes, outline, meta));
+                        let pages = info.sizes.len();
+                        t.annots = info.annots;
+                        t.fields = info.fields;
+                        t.state = DocState::Ready(OpenDoc::new(info.sizes, outline, meta));
                         t.pending_scroll = Some(Vec2::ZERO);
                         // Pick up where you left off, with your markers.
                         if let Some(r) = self.recent.get(&t.path) {
@@ -328,10 +335,12 @@ impl Viewer {
                         }
                     }
                 }
-                Event::Annots { doc, page, annots } => {
+                Event::PageChanged { doc, page, annots, fields } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         t.annots.retain(|a| a.page != page);
                         t.annots.extend(annots);
+                        t.fields.retain(|f| f.page != page);
+                        t.fields.extend(fields);
                     }
                     if self.textures_for == Some(doc)
                         && let Some(t) = self.textures.get_mut(&page)
@@ -396,7 +405,8 @@ impl Viewer {
         }
 
         let blocked = self.dialog_open();
-        let typing = ctx.text_edit_focused();
+        // A focused form field takes plain keys (Space, arrows, letters) too.
+        let typing = ctx.text_edit_focused() || self.fill.active();
         for cmd in self.keys.process(ctx, typing, blocked) {
             self.execute(ctx, cmd);
         }
@@ -495,7 +505,7 @@ impl Viewer {
     fn titlebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let bar = ui.max_rect();
-        let drag = ui.interact(bar, Id::unique("titlebar-drag"), Sense::click_and_drag());
+        let drag = ui.interact(bar, Id::unique("titlebar-drag"), Sense::CLICK | Sense::DRAG);
         if drag.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
@@ -585,7 +595,11 @@ impl Viewer {
                 None => {}
             },
             SideTab::Contents => contents_ui(ui, p, tab, focus_filter),
-            SideTab::Info => info_ui(ui, p, tab, cached, tex_bytes, open_tabs),
+            SideTab::Info => {
+                if info_ui(ui, p, tab, cached, tex_bytes, open_tabs) {
+                    worker.edit(tab.id, Edit::ResetForm);
+                }
+            }
         }
     }
 
@@ -638,7 +652,7 @@ impl Viewer {
         let ppp = ui.ctx().pixels_per_point();
         let avail = ui.available_size();
         let Some(i) = self.active_idx() else { return };
-        let Viewer { tabs, textures, textures_for, worker, idle, markup, .. } = self;
+        let Viewer { tabs, textures, textures_for, worker, idle, markup, fill, .. } = self;
         let tab = &mut tabs[i];
         if *textures_for != Some(tab.id) {
             // Switched tabs: free the previous tab's pages.
@@ -657,7 +671,7 @@ impl Viewer {
 
         let shadow = Shadow { offset: [0, 2], blur: 14, spread: 0, color: p.shadow };
         let tex_ref = &*textures;
-        let (tab_id, annots) = (tab.id, &tab.annots);
+        let (tab_id, annots, fields) = (tab.id, &tab.annots, &tab.fields);
         let out = area.show_viewport(ui, |ui, vp| {
             let mut geoms = Vec::new();
             let content = vec2(doc.content.x.max(vp.width()), doc.content.y);
@@ -691,15 +705,22 @@ impl Viewer {
                 geoms.push(PageGeom { page: i, rect, origin: (s.x0, s.y0), zoom });
             }
             // Highlight / draw / erase / select on the visible pages.
-            let requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, p);
+            let mut requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, p);
+            // Forms are filled in with the Select tool (the others draw on the page).
+            if markup.tool == Tool::Select {
+                requests.extend(fill.canvas(ui, ui.clip_rect(), &geoms, tab_id, fields, p));
+            }
             (first, last, vp, requests)
         });
 
         let (first, last, vp, requests) = out.inner;
+        let mut reveal = None;
         for r in requests {
             match r {
                 Request::Select(s) => worker.select(s),
                 Request::Edit(doc, edit) => worker.edit(doc, edit),
+                // A third of the way down the view, measured from the page box.
+                Request::Reveal { page, top } => reveal = Some((page, (top - doc.sizes[page].y0 - avail.y * 0.35 / zoom).max(0.0))),
             }
         }
         tab.scroll = out.state.clamped_offset();
@@ -735,6 +756,9 @@ impl Viewer {
         // Evict textures that are no longer near the viewport (one page of slack avoids thrashing).
         let keep = first.saturating_sub(margin + 1)..=last + margin + 1;
         textures.retain(|pg, _| keep.contains(pg));
+        if let Some((page, top)) = reveal {
+            tab.jump_to(page, Some(top));
+        }
     }
 
     /// Floating page / zoom controls, bottom-centre of the canvas.
@@ -927,64 +951,84 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
     }
 }
 
-fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: usize, open_tabs: usize) {
-    let Some(doc) = tab.doc() else { return };
+/// Returns true when "Reset form" was clicked.
+fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: usize, open_tabs: usize) -> bool {
+    let mut reset = false;
+    let Some(doc) = tab.doc() else { return false };
     let m = &doc.meta;
     let size = doc.sizes.first().map(|s| {
         format!("{:.0} × {:.0} pt  ·  {:.0} × {:.0} mm", s.width, s.height, s.width / 72.0 * 25.4, s.height / 72.0 * 25.4)
     });
 
-    let section = |ui: &mut egui::Ui, title: &str| {
+    // A section is a heading plus key/value rows; sections whose values are all empty are skipped.
+    let section = |ui: &mut egui::Ui, title: &str, rows: &[(&str, &str)]| {
+        if rows.iter().all(|(_, v)| v.is_empty()) {
+            return;
+        }
         ui.add_space(14.0);
         ui.label(RichText::new(title.to_uppercase()).font(theme::medium(10.5)).color(p.faint));
         ui.add_space(2.0);
-    };
-    let field = |ui: &mut egui::Ui, key: &str, value: &str| {
-        if value.is_empty() {
-            return;
+        for (key, value) in rows.iter().filter(|(_, v)| !v.is_empty()) {
+            ui.add_space(6.0);
+            ui.label(RichText::new(*key).font(theme::mono(11.0)).color(p.muted));
+            ui.add(egui::Label::new(RichText::new(*value).color(p.text)).wrap());
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new(key).font(theme::mono(11.0)).color(p.muted));
-        ui.add(egui::Label::new(RichText::new(value).color(p.text)).wrap());
     };
 
     egui::ScrollArea::vertical().auto_shrink(false).id_salt("info").show(ui, |ui| {
         ui.add_space(-8.0);
         ui.spacing_mut().item_spacing.y = 2.0;
-        section(ui, "Document");
-        field(ui, "Title", &m.title);
-        field(ui, "Author", &m.author);
-        field(ui, "Subject", &m.subject);
-        field(ui, "Keywords", &m.keywords);
+        let created = pretty_date(&m.creation_date);
+        let modified = pretty_date(&m.mod_date);
+        let size_mb = match m.file_size {
+            n if n < 1_000_000 => format!("{:.0} KB", (n as f64 / 1e3).max(1.0)),
+            n => format!("{:.1} MB", n as f64 / 1e6),
+        };
+        let pages = m.page_count.to_string();
+        let name = tab.name();
+        section(ui, "Document", &[("Title", &m.title), ("Author", &m.author), ("Subject", &m.subject), ("Keywords", &m.keywords)]);
+        section(
+            ui,
+            "File",
+            &[("Name", &name), ("Size", &size_mb), ("Pages", &pages), ("Page size", size.as_deref().unwrap_or("")), ("Format", &m.format), ("Encryption", &m.encryption)],
+        );
 
-        section(ui, "File");
-        field(ui, "Name", &tab.name());
-        field(ui, "Size", &format!("{:.1} MB", m.file_size as f64 / 1e6));
-        field(ui, "Pages", &m.page_count.to_string());
-        field(ui, "Page size", size.as_deref().unwrap_or(""));
-        field(ui, "Format", &m.format);
-        field(ui, "Encryption", &m.encryption);
-        field(ui, "Form fields", if m.has_form { "Yes" } else { "None" });
+        // Forms: how much is filled in, and a way to start over.
+        let fillable: Vec<_> = tab.fields.iter().filter(|f| !f.read_only && f.kind != FieldKind::Other).collect();
+        if !fillable.is_empty() {
+            let filled = fillable.iter().filter(|f| if f.on_state.is_some() { f.is_on() } else { !f.value.is_empty() }).count();
+            section(ui, "Form", &[("Fields", &format!("{} fields · {filled} filled", fillable.len()))]);
+            ui.add_space(6.0);
+            reset = widgets::small_button(ui, "Reset form", false).on_hover_text("Clear every field (undo with ^U)").clicked();
+        }
 
-        section(ui, "History");
-        field(ui, "Created", &pretty_date(&m.creation_date));
-        field(ui, "Modified", &pretty_date(&m.mod_date));
-        field(ui, "Creator", &m.creator);
-        field(ui, "Producer", &m.producer);
+        section(ui, "History", &[("Created", &created), ("Modified", &modified), ("Creator", &m.creator), ("Producer", &m.producer)]);
 
         let set: Vec<String> =
             tab.markers.iter().enumerate().filter_map(|(d, m)| m.map(|(pg, _)| format!("{d} → p. {}", pg + 1))).collect();
-        section(ui, "Markers");
-        field(ui, "^K 0–9 sets · ^Q 0–9 jumps", &if set.is_empty() { "None yet".to_owned() } else { set.join("   ") });
+        let markers = if set.is_empty() { "None yet".to_owned() } else { set.join("   ") };
+        section(ui, "Markers", &[("^K 0–9 sets · ^Q 0–9 jumps", &markers)]);
 
-        section(ui, "Memory");
-        field(ui, "Rendered pages held", &format!("{cached}  ·  {:.1} MB", tex_bytes as f64 / 1e6));
-        field(ui, "Open tabs", &format!("{open_tabs}  (only the active one holds pages)"));
+        let held = format!("{cached}  ·  {:.1} MB", tex_bytes as f64 / 1e6);
+        let tabs_note = format!("{open_tabs}  (only the active one holds pages)");
+        section(ui, "Memory", &[("Rendered pages held", &held), ("Open tabs", &tabs_note)]);
         ui.add_space(12.0);
     });
+    reset
 }
 
 impl eframe::App for Viewer {
+    /// Take Tab presses away from egui before it sees them. egui would otherwise move
+    /// its own keyboard focus to the next button in the window, and a later Enter would
+    /// "click" it. Tab belongs to the form navigation, except while a text box such as
+    /// the finder or a search field is being typed in (and the form isn't).
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if ctx.text_edit_focused() && !self.fill.active() {
+            return;
+        }
+        self.fill.take_tabs(&mut raw_input.events);
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for i in 0..self.tabs.len() {
             self.remember_tab(i);
@@ -1087,6 +1131,7 @@ impl eframe::App for Viewer {
         }
         self.merge.show(&ctx, &self.status_tx);
 
+        self.fill.end_frame();
         if let Some(shot) = self.shot.take() {
             self.shot = Some(self.drive_shot(&ctx, shot));
         }
@@ -1180,6 +1225,21 @@ impl Viewer {
         if ready && std::env::var_os("BOOKMARK_DIRTY").is_some() && let Some(t) = self.tab_mut() {
             t.edit.dirty = true; // show the unsaved state (screenshots only)
             t.edit.can_undo = true;
+        }
+        if ready
+            && let Ok(name) = std::env::var("BOOKMARK_FIELD")
+            && let Some(i) = self.active_idx()
+            && let Some(f) = self.tabs[i].fields.iter().find(|f| f.name == name).cloned()
+            && !self.fill_shot_done
+        {
+            self.fill_shot_done = true; // open that field's editor or list (screenshots only)
+            self.fill.focus(&f, self.tabs[i].id, &mut Vec::new());
+            if matches!(f.kind, FieldKind::Choice { .. }) {
+                self.fill.open_choices();
+            }
+            if let Ok(text) = std::env::var("BOOKMARK_TYPE") {
+                self.fill.type_text(&text);
+            }
         }
         if ready && let Some(d) = shot.dialog.take() {
             match d.as_str() {

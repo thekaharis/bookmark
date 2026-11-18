@@ -89,7 +89,7 @@ impl PageGeom {
         pos2(self.rect.min.x + (x - self.origin.0) * self.zoom, self.rect.min.y + (y - self.origin.1) * self.zoom)
     }
 
-    fn rect_to_screen(&self, r: [f32; 4]) -> Rect {
+    pub fn rect_to_screen(&self, r: [f32; 4]) -> Rect {
         Rect::from_two_pos(self.to_screen((r[0], r[1])), self.to_screen((r[2], r[3])))
     }
 }
@@ -98,6 +98,8 @@ impl PageGeom {
 pub enum Request {
     Select(SelectRequest),
     Edit(DocId, Edit),
+    /// Scroll so this spot (page space `top`) is comfortably in view.
+    Reveal { page: usize, top: f32 },
 }
 
 pub enum SidebarAction {
@@ -152,7 +154,7 @@ impl Markup {
     /// Input and previews on the visible pages. `area` is the visible canvas.
     pub fn canvas(&mut self, ui: &mut Ui, area: Rect, pages: &[PageGeom], doc: DocId, annots: &[Annot], p: &Palette) -> Vec<Request> {
         let mut out = Vec::new();
-        let resp = ui.interact(area, Id::unique(("markup-canvas", doc)), Sense::click_and_drag());
+        let resp = ui.interact(area, Id::unique(("markup-canvas", doc)), Sense::CLICK | Sense::DRAG);
         let geom_at = |pos: Pos2| pages.iter().find(|g| g.rect.contains(pos));
 
         // What's under the pointer.
@@ -328,7 +330,7 @@ impl Markup {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (tool, icon, label, key) in tools {
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::CLICK);
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{label}  {key}"));
                 let on = self.tool == tool;
                 let bg = if on { p.selected } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
@@ -355,7 +357,7 @@ impl Markup {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_space(4.0);
                 for (i, (name, c)) in colors.iter().enumerate() {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::CLICK);
                     let resp = resp.on_hover_text(*name).on_hover_cursor(CursorIcon::PointingHand);
                     if *chosen == i {
                         ui.painter().circle_stroke(rect.center(), 11.0, Stroke::new(1.5, p.text));
@@ -368,7 +370,7 @@ impl Markup {
                 if self.tool == Tool::Pen {
                     widgets::vsep(ui);
                     for (i, wpt) in WIDTHS.iter().enumerate() {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::CLICK);
                         let resp = resp.on_hover_text(format!("{wpt} pt")).on_hover_cursor(CursorIcon::PointingHand);
                         if self.width == i {
                             ui.painter().rect_filled(rect, RADIUS_CTRL, p.selected);
@@ -434,7 +436,7 @@ impl Markup {
         egui::ScrollArea::vertical().auto_shrink(false).id_salt(("markup-list", doc)).show_rows(ui, ROW, list.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for a in &list[range] {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::CLICK);
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 let selected = self.selected == Some((doc, a.id));
                 let bg = if selected { p.selected } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };

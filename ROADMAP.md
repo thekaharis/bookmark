@@ -72,7 +72,11 @@ crates/
 - Select, move, delete and recolour existing annotations; undo/redo using MuPDF operations (`begin_operation`/`end_operation`).
 - Re-render only the touched page after an edit. Dirty indicator; save (incremental) and save as.
 
-### M4: Forms
+### M4: Forms (in progress)
+- [x] List fields (text, multi-line, checkbox, radio group, dropdown/list) with on-states, options, text size
+- [x] Fill in place: text editor over the field, toggles, dropdown list; Tab / Shift+Tab order; Space / Enter
+- [x] Undoable, saved incrementally; reset form; radio groups kept exclusive (MuPDF only updates the clicked widget)
+- [ ] Flatten on save (bake); list boxes with multi-select; password fields shown masked
 - Enumerate widgets per page (`PdfPage::widgets`) and draw hit areas over them.
 - Text fields: an egui `TextEdit` overlaid at the widget rect while editing, committed with `set_value`. Checkboxes and radio buttons toggle on click. Combo and list boxes get a dropdown.
 - Tab order between fields, a reset-form command, and an optional "flatten on save" (`bake`).

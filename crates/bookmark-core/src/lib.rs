@@ -12,11 +12,13 @@
 mod cache;
 mod doc;
 mod ffi;
+mod forms;
 mod markup;
 pub mod ops;
 
 pub use cache::{DEFAULT_CACHE_BYTES, set_thread_cache_limit};
 
 pub use doc::{Doc, Metadata, OutlineItem, PageSize, RenderedPage};
-pub use markup::{Annot, AnnotKind, Point, Quad};
+pub use forms::{Field, FieldKind};
+pub use markup::{Annot, AnnotKind, PageInfo, Point, Quad};
 pub use ops::{merge, parse_ranges, split, PageRanges};

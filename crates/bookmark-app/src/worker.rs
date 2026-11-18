@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bookmark_core::{Annot, Doc, Metadata, OutlineItem, PageSize, Point, Quad};
+use bookmark_core::{Annot, Doc, Field, Metadata, OutlineItem, PageInfo, Point, Quad};
 use eframe::egui;
 
 /// Identifies an open document. Assigned by the UI, one per tab.
@@ -37,6 +37,9 @@ pub enum Edit {
     Highlight { page: usize, quads: Vec<Quad>, color: [f32; 3] },
     Ink { page: usize, strokes: Vec<Vec<Point>>, color: [f32; 3], width: f32 },
     Delete { page: usize, id: i32 },
+    /// Fill in a form field: text, a dropdown choice, or a checkbox/radio state (`Off` clears).
+    SetField { page: usize, id: i32, value: String },
+    ResetForm,
     Undo,
     Redo,
     Save,
@@ -53,13 +56,13 @@ pub struct EditState {
 
 #[allow(clippy::large_enum_variant)] // Opened is sent once per document
 pub enum Event {
-    Opened { doc: DocId, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata, annots: Vec<Annot> },
+    Opened { doc: DocId, info: PageInfo, outline: Vec<OutlineItem>, meta: Metadata },
     OpenFailed { doc: DocId, error: String },
     /// Ready to upload: built here so the UI thread never touches pixels.
     Rendered { job: Job, image: egui::ColorImage },
     RenderFailed { job: Job, error: String },
-    /// A page's annotations changed: here is its new list (and its pixels are stale).
-    Annots { doc: DocId, page: usize, annots: Vec<Annot> },
+    /// A page changed: its annotations and form fields now, and its pixels are stale.
+    PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field> },
     /// Text under a highlight drag.
     Selection { doc: DocId, page: usize, quads: Vec<Quad> },
     Edited { doc: DocId, state: EditState },
@@ -171,12 +174,12 @@ enum Task {
     Render(Job),
 }
 
-/// An open document plus the pages its undo/redo steps touched, so undoing
-/// re-lists only that page.
+/// An open document plus the pages each undo/redo step touched, so undoing
+/// re-lists only those pages.
 struct Open {
     doc: Doc,
-    undo_pages: Vec<usize>,
-    redo_pages: Vec<usize>,
+    undo_pages: Vec<Vec<usize>>,
+    redo_pages: Vec<Vec<usize>>,
 }
 
 fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Context) {
@@ -226,9 +229,9 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
                 }
             }
             Task::Open(doc, path) => match load(&path) {
-                Ok((d, sizes, outline, meta, annots)) => {
+                Ok((d, info, outline, meta)) => {
                     docs.insert(doc, Open { doc: d, undo_pages: Vec::new(), redo_pages: Vec::new() });
-                    vec![Event::Opened { doc, sizes, outline, meta, annots }]
+                    vec![Event::Opened { doc, info, outline, meta }]
                 }
                 Err(e) => vec![Event::OpenFailed { doc, error: format!("{e:#}") }],
             },
@@ -256,14 +259,16 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
 /// Apply one edit and report what changed.
 fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
     let Open { doc, undo_pages, redo_pages } = open;
-    let is_new = matches!(edit, Edit::Highlight { .. } | Edit::Ink { .. } | Edit::Delete { .. });
-    let changed: anyhow::Result<Option<usize>> = match edit {
-        Edit::Highlight { page, quads, color } => doc.add_highlight(page, &quads, color).map(|_| Some(page)),
-        Edit::Ink { page, strokes, color, width } => doc.add_ink(page, &strokes, color, width).map(|_| Some(page)),
-        Edit::Delete { page, id } => doc.delete_annot(page, id).map(|_| Some(page)),
-        // Undo/redo move the touched page between the two stacks.
-        Edit::Undo => Ok(doc.undo().then(|| undo_pages.pop()).flatten().inspect(|&p| redo_pages.push(p))),
-        Edit::Redo => Ok(doc.redo().then(|| redo_pages.pop()).flatten().inspect(|&p| undo_pages.push(p))),
+    let is_new = !matches!(edit, Edit::Undo | Edit::Redo | Edit::Save | Edit::SaveCopy(_));
+    let changed: anyhow::Result<Vec<usize>> = match edit {
+        Edit::Highlight { page, quads, color } => doc.add_highlight(page, &quads, color).map(|_| vec![page]),
+        Edit::Ink { page, strokes, color, width } => doc.add_ink(page, &strokes, color, width).map(|_| vec![page]),
+        Edit::Delete { page, id } => doc.delete_annot(page, id).map(|_| vec![page]),
+        Edit::SetField { page, id, value } => doc.set_field(page, id, &value).map(|_| vec![page]),
+        Edit::ResetForm => doc.reset_form(),
+        // Undo/redo move the touched pages between the two stacks.
+        Edit::Undo => Ok(doc.undo().then(|| undo_pages.pop()).flatten().inspect(|p| redo_pages.push(p.clone())).unwrap_or_default()),
+        Edit::Redo => Ok(doc.redo().then(|| redo_pages.pop()).flatten().inspect(|p| undo_pages.push(p.clone())).unwrap_or_default()),
         Edit::Save => {
             let result = doc.save();
             if result.is_ok() && !doc.can_undo() {
@@ -279,20 +284,18 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
             return vec![Event::Saved { doc: id, copy: Some(dst), result }];
         }
     };
-    let page = match changed {
-        Ok(page) => page,
+    let pages = match changed {
+        Ok(pages) => pages,
         Err(e) => return vec![Event::EditFailed { error: format!("{e:#}") }],
     };
-    let mut events = Vec::new();
-    if let Some(page) = page {
-        if is_new {
-            undo_pages.push(page);
-            redo_pages.clear();
-        }
-        if let Ok(annots) = doc.annotations(page) {
-            events.push(Event::Annots { doc: id, page, annots });
-        }
+    if is_new && !pages.is_empty() {
+        undo_pages.push(pages.clone());
+        redo_pages.clear();
     }
+    let mut events: Vec<Event> = pages
+        .into_iter()
+        .filter_map(|page| Some(Event::PageChanged { doc: id, page, annots: doc.annotations(page).ok()?, fields: doc.fields(page).ok()? }))
+        .collect();
     events.push(Event::Edited { doc: id, state: edit_state(doc) });
     events
 }
@@ -301,13 +304,12 @@ fn edit_state(doc: &Doc) -> EditState {
     EditState { dirty: doc.is_dirty(), can_undo: doc.can_undo(), can_redo: doc.can_redo() }
 }
 
-#[allow(clippy::type_complexity)]
-fn load(path: &PathBuf) -> anyhow::Result<(Doc, Vec<PageSize>, Vec<OutlineItem>, Metadata, Vec<Annot>)> {
+fn load(path: &PathBuf) -> anyhow::Result<(Doc, PageInfo, Vec<OutlineItem>, Metadata)> {
     let doc = Doc::open(path)?;
-    let (sizes, annots) = doc.page_info()?;
+    let info = doc.page_info()?;
     let outline = doc.outline().unwrap_or_default();
     let meta = doc.metadata()?;
-    Ok((doc, sizes, outline, meta, annots))
+    Ok((doc, info, outline, meta))
 }
 
 #[cfg(test)]
@@ -358,8 +360,8 @@ mod tests {
 
         let w = Worker::spawn(egui::Context::default());
         w.open(1, path.clone());
-        let Event::Opened { annots, .. } = next(&w, |e| matches!(e, Event::Opened { .. })) else { unreachable!() };
-        assert!(annots.is_empty());
+        let Event::Opened { info, .. } = next(&w, |e| matches!(e, Event::Opened { .. })) else { unreachable!() };
+        assert!(info.annots.is_empty());
 
         // Dragging across the text: the worker answers with the quads to highlight.
         w.select(SelectRequest { doc: 1, page: 0, from: (70.0, 85.0), to: (400.0, 85.0) });
@@ -367,16 +369,16 @@ mod tests {
         assert!(!quads.is_empty());
 
         w.edit(1, Edit::Highlight { page: 0, quads, color: [1.0, 0.86, 0.36] });
-        let Event::Annots { annots, .. } = next(&w, |e| matches!(e, Event::Annots { .. })) else { unreachable!() };
+        let Event::PageChanged { annots, .. } = next(&w, |e| matches!(e, Event::PageChanged { .. })) else { unreachable!() };
         assert_eq!(annots.len(), 1);
         let Event::Edited { state, .. } = next(&w, |e| matches!(e, Event::Edited { .. })) else { unreachable!() };
         assert_eq!(state, EditState { dirty: true, can_undo: true, can_redo: false });
 
         w.edit(1, Edit::Undo);
-        let Event::Annots { annots, page, .. } = next(&w, |e| matches!(e, Event::Annots { .. })) else { unreachable!() };
+        let Event::PageChanged { annots, page, .. } = next(&w, |e| matches!(e, Event::PageChanged { .. })) else { unreachable!() };
         assert_eq!((page, annots.len()), (0, 0), "undo re-lists the page it touched");
         w.edit(1, Edit::Redo);
-        let Event::Annots { annots, .. } = next(&w, |e| matches!(e, Event::Annots { .. })) else { unreachable!() };
+        let Event::PageChanged { annots, .. } = next(&w, |e| matches!(e, Event::PageChanged { .. })) else { unreachable!() };
         assert_eq!(annots.len(), 1);
 
         w.edit(1, Edit::Save);
@@ -385,7 +387,7 @@ mod tests {
         let Event::Edited { state, .. } = next(&w, |e| matches!(e, Event::Edited { .. })) else { unreachable!() };
         assert!(!state.dirty);
         drop(w);
-        assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().1.len(), 1, "the highlight is in the file");
+        assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().annots.len(), 1, "the highlight is in the file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

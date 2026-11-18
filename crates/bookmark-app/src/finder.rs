@@ -363,7 +363,7 @@ impl Finder {
                 let it = &self.items[self.ranked[n]];
                 // ⌘1–⌘9 for the first nine rows on screen.
                 let quick = Some(n - self.first_visible).filter(|&k| k < QUICK_KEYS.len()).map(|k| format!("⌘{}", k + 1));
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::CLICK);
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                     self.selected = n;
@@ -446,7 +446,7 @@ impl Finder {
                 ui.add_space(6.0);
                 if self.scope == Some(Scope::All) && !self.index.denied.is_empty() {
                     let text = format!("can't search {}", self.index.denied.join(", "));
-                    let link = ui.add(egui::Label::new(RichText::new(text).font(theme::mono(11.0)).color(p.danger)).sense(Sense::click()));
+                    let link = ui.add(egui::Label::new(RichText::new(text).font(theme::mono(11.0)).color(p.danger)).sense(Sense::CLICK));
                     let link = link.on_hover_text(
                         "macOS hasn't given Bookmark access to these places.\nClick to open System Settings › Privacy & Security › Files & Folders, then allow Bookmark.",
                     );

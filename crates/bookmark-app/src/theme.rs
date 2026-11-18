@@ -43,6 +43,8 @@ pub struct Palette {
     pub accent_text: Color32,
     pub danger: Color32,
     pub shadow: Color32,
+    /// Dims the page around a spotlighted form field.
+    pub scrim: Color32,
     /// Multiplied into page textures; slightly dims white paper in dark mode.
     pub page_tint: Color32,
 }
@@ -62,6 +64,7 @@ pub const DARK: Palette = Palette {
     accent_text: Color32::from_rgb(0x13, 0x16, 0x1a),
     danger: Color32::from_rgb(0xd8, 0x8c, 0x84),
     shadow: Color32::from_black_alpha(110),
+    scrim: Color32::from_black_alpha(58),
     page_tint: Color32::from_rgb(0xe6, 0xe5, 0xe2),
 };
 
@@ -80,6 +83,7 @@ pub const LIGHT: Palette = Palette {
     accent_text: Color32::from_rgb(0xfa, 0xfa, 0xf8),
     danger: Color32::from_rgb(0xb5, 0x5d, 0x55),
     shadow: Color32::from_black_alpha(28),
+    scrim: Color32::from_black_alpha(46),
     page_tint: Color32::WHITE,
 };
 

@@ -74,6 +74,14 @@ impl AnnotKind {
     }
 }
 
+/// Everything about a document's pages that the viewer needs up front.
+#[derive(Debug, Default)]
+pub struct PageInfo {
+    pub sizes: Vec<PageSize>,
+    pub annots: Vec<Annot>,
+    pub fields: Vec<crate::forms::Field>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Annot {
     /// PDF object number: stable for the annotation's lifetime.
@@ -88,18 +96,18 @@ pub struct Annot {
 }
 
 impl Doc {
-    /// Page sizes and all user annotations, in one pass over the pages.
-    pub fn page_info(&self) -> Result<(Vec<PageSize>, Vec<Annot>)> {
+    /// Page sizes, user annotations and form fields, in one pass over the pages.
+    pub fn page_info(&self) -> Result<PageInfo> {
         let n = self.inner.page_count()?;
-        let mut sizes = Vec::with_capacity(n as usize);
-        let mut annots = Vec::new();
+        let mut info = PageInfo { sizes: Vec::with_capacity(n as usize), ..Default::default() };
         for i in 0..n {
             let page = self.inner.load_pdf_page(i)?;
             let b = page.bounds()?;
-            sizes.push(PageSize { width: b.width(), height: b.height(), x0: b.x0, y0: b.y0 });
-            annots.extend(page_annots(&page, i as usize)?);
+            info.sizes.push(PageSize { width: b.width(), height: b.height(), x0: b.x0, y0: b.y0 });
+            info.annots.extend(page_annots(&page, i as usize)?);
+            info.fields.extend(crate::forms::page_fields(&page, i as usize)?);
         }
-        Ok((sizes, annots))
+        Ok(info)
     }
 
     pub fn annotations(&self, page: usize) -> Result<Vec<Annot>> {
@@ -163,7 +171,7 @@ impl Doc {
     }
 
     /// Group the edits in `f` into one undo step.
-    fn operation(&mut self, label: &str, f: impl FnOnce(&mut Doc) -> Result<()>) -> Result<()> {
+    pub(crate) fn operation(&mut self, label: &str, f: impl FnOnce(&mut Doc) -> Result<()>) -> Result<()> {
         self.inner.begin_operation(label)?;
         match f(self) {
             Ok(()) => {

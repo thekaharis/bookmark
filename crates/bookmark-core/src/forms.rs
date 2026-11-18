@@ -1,0 +1,179 @@
+//! Form filling: listing a document's fields and changing their values.
+//!
+//! Fields are AcroForm widgets. MuPDF updates their appearance when a value
+//! changes, so the rendered page always shows what was entered. Like
+//! annotations, every change is one undoable step and is saved with the file.
+//! JavaScript (calculations, validation) is not run.
+
+use anyhow::{Context, Result, bail};
+use mupdf::pdf::{FieldFlags, PdfObject, PdfPage, PdfWidget, WidgetType};
+
+use crate::doc::Doc;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldKind {
+    Text { multiline: bool, password: bool },
+    Checkbox,
+    /// One option of a radio group (each option is its own widget).
+    Radio,
+    /// A dropdown (`combo`) or list box, with its choices.
+    Choice { options: Vec<String>, combo: bool },
+    /// Push buttons, signatures and anything else that isn't filled in by typing or clicking.
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    /// The widget's PDF object number.
+    pub id: i32,
+    pub page: usize,
+    pub kind: FieldKind,
+    /// `[x0, y0, x1, y1]` in page space.
+    pub rect: [f32; 4],
+    /// Fully qualified field name, e.g. `applicant.email`.
+    pub name: String,
+    /// The tooltip the form's author gave the field, if any.
+    pub label: String,
+    /// Text for text fields and dropdowns; for checkboxes and radios, the
+    /// selected state's name (`Off` when unselected).
+    pub value: String,
+    /// Checkboxes and radios: the state name that means "this one is on".
+    pub on_state: Option<String>,
+    pub read_only: bool,
+    pub required: bool,
+    /// Text size from the field's default appearance (0 = fit to the field).
+    pub font_size: f32,
+}
+
+impl Field {
+    pub fn is_on(&self) -> bool {
+        self.on_state.as_deref().is_some_and(|on| on == self.value)
+    }
+}
+
+impl Doc {
+    /// The fillable fields on one page.
+    pub fn fields(&self, page: usize) -> Result<Vec<Field>> {
+        page_fields(&self.inner.load_pdf_page(page as i32)?, page)
+    }
+
+    /// Set a field's value: the text for text fields and dropdowns, or the
+    /// state name for checkboxes and radios (`Off` to clear).
+    pub fn set_field(&mut self, page: usize, id: i32, value: &str) -> Result<()> {
+        self.operation("Fill in", |doc| {
+            let mut pdf_page = doc.inner.load_pdf_page(page as i32)?;
+            let mut widget = pdf_page.widgets().find(|w| w.xref().ok() == Some(id)).context("field not found")?;
+            if widget.is_readonly()? {
+                bail!("this field is read-only");
+            }
+            let group = matches!(widget.r#type()?, WidgetType::RadioButton | WidgetType::Checkbox).then(|| widget.name().ok().flatten()).flatten();
+            if !widget.set_value(&mut doc.inner, value, true)? {
+                bail!("the form rejected this value");
+            }
+            // MuPDF only updates the clicked widget's on/off state. Give every widget of
+            // the same radio group (or checkbox field) the value too: the one whose
+            // on-state matches turns on, the others turn off.
+            if let Some(group) = group {
+                for mut sibling in pdf_page.widgets().filter(|w| w.xref().ok() != Some(id) && w.name().ok().flatten().as_deref() == Some(group.as_str())) {
+                    sibling.set_value(&mut doc.inner, value, true)?;
+                }
+            }
+            pdf_page.update()?;
+            Ok(())
+        })
+    }
+
+    /// Clear every field back to its default. Returns the pages that changed.
+    pub fn reset_form(&mut self) -> Result<Vec<usize>> {
+        let mut pages = Vec::new();
+        self.operation("Reset form", |doc| {
+            for i in 0..doc.inner.page_count()? {
+                let mut page = doc.inner.load_pdf_page(i)?;
+                let mut changed = false;
+                for mut w in page.widgets() {
+                    if !w.is_readonly().unwrap_or(true) {
+                        w.reset(&mut doc.inner)?;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    page.update()?;
+                    pages.push(i as usize);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(pages)
+    }
+}
+
+pub(crate) fn page_fields(page: &PdfPage, index: usize) -> Result<Vec<Field>> {
+    let mut out = Vec::new();
+    for w in page.widgets() {
+        let Ok(kind) = w.r#type() else { continue };
+        let flags = w.field_flags().unwrap_or(FieldFlags::empty());
+        let obj = w.annotation().object();
+        let kind = match kind {
+            WidgetType::Text => FieldKind::Text { multiline: flags.contains(FieldFlags::MULTILINE), password: flags.contains(FieldFlags::PASSWORD) },
+            WidgetType::Checkbox => FieldKind::Checkbox,
+            WidgetType::RadioButton => FieldKind::Radio,
+            WidgetType::Combobox | WidgetType::Listbox => FieldKind::Choice { options: options(&obj), combo: kind == WidgetType::Combobox },
+            _ => FieldKind::Other,
+        };
+        let on_state = matches!(kind, FieldKind::Checkbox | FieldKind::Radio).then(|| on_state(&obj)).flatten();
+        let r = w.annotation().rect()?;
+        let font_size = w.annotation().default_appearance().ok().flatten().map_or(0.0, |da| da.size);
+        out.push(Field {
+            id: w.xref()?,
+            page: index,
+            kind,
+            rect: [r.x0, r.y0, r.x1, r.y1],
+            name: w.name().ok().flatten().unwrap_or_default(),
+            label: w.label().ok().flatten().unwrap_or_default(),
+            value: field_value(&w, &obj),
+            on_state,
+            read_only: flags.contains(FieldFlags::READ_ONLY),
+            required: flags.contains(FieldFlags::REQUIRED),
+            font_size,
+        });
+    }
+    Ok(out)
+}
+
+/// A checkbox or radio is "on" when its appearance state (`/AS`) is its on-state.
+fn field_value(w: &PdfWidget, obj: &PdfObject) -> String {
+    match w.r#type() {
+        Ok(WidgetType::Checkbox | WidgetType::RadioButton) => {
+            obj.get_dict("AS").ok().flatten().and_then(|n| name(&n)).unwrap_or_else(|| "Off".into())
+        }
+        _ => w.value().ok().flatten().unwrap_or_default(),
+    }
+}
+
+/// The name of the "on" appearance (anything that isn't `Off`), from `/AP /N`.
+fn on_state(obj: &PdfObject) -> Option<String> {
+    let normal = obj.get_dict("AP").ok()??.get_dict("N").ok()??;
+    // (`len()` counts arrays only, so walk the dictionary's keys until they run out.)
+    (0..).map_while(|i| normal.get_dict_key(i).ok().flatten()).filter_map(|k| name(&k)).find(|k| k != "Off")
+}
+
+/// A choice field's options: `/Opt` holds strings, or `[export, display]` pairs.
+fn options(obj: &PdfObject) -> Vec<String> {
+    let Some(opt) = obj.get_dict_inheritable("Opt").ok().flatten() else { return Vec::new() };
+    let n = opt.len().unwrap_or(0) as i32;
+    (0..n)
+        .filter_map(|i| opt.get_array(i).ok().flatten())
+        .filter_map(|o| match o.is_array().unwrap_or(false) {
+            true => o.get_array(1).ok().flatten().and_then(|d| text(&d)),
+            false => text(&o),
+        })
+        .collect()
+}
+
+fn name(o: &PdfObject) -> Option<String> {
+    o.as_name().ok().map(|n| String::from_utf8_lossy(&n).into_owned())
+}
+
+fn text(o: &PdfObject) -> Option<String> {
+    o.as_string().ok()
+}

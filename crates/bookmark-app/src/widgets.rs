@@ -1,4 +1,8 @@
 //! Small custom controls that make up Bookmark's chrome.
+//!
+//! They sense clicks but are never keyboard-focusable (`Sense::CLICK`, not
+//! `Sense::click()`): Bookmark has its own keyboard system, and a focused
+//! button would otherwise be "clicked" again by a later Enter or Space.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Response, Sense, Stroke, StrokeKind, TextEdit, Ui,
@@ -23,7 +27,7 @@ pub fn cmd_button(ui: &mut Ui, icon: Icon, label: &str, cmd: Cmd, on: bool) -> R
 /// `tip` is only built when the button is hovered, not every frame.
 fn icon_impl(ui: &mut Ui, icon: Icon, on: bool, tip: impl FnOnce() -> String) -> Response {
     let p = theme::palette(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::CLICK);
     let resp = if resp.hovered() { resp.on_hover_text(tip()) } else { resp };
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
@@ -64,7 +68,7 @@ fn button_sized(ui: &mut Ui, label: &str, primary: bool, height: f32, pad: f32) 
     let font = theme::mono(12.0);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let size = vec2(galley.size().x + 2.0 * pad, height);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK);
     let resp = resp.on_hover_cursor(if ui.is_enabled() { CursorIcon::PointingHand } else { CursorIcon::NotAllowed });
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
@@ -96,7 +100,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let seg_w = (outer.width() - 4.0) / options.len() as f32;
     for (i, (opt, label)) in options.iter().enumerate() {
         let r = egui::Rect::from_min_size(outer.min + vec2(2.0 + i as f32 * seg_w, 2.0), vec2(seg_w, outer.height() - 4.0));
-        let resp = ui.interact(r, ui.scope_id().with(("seg", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let resp = ui.interact(r, ui.scope_id().with(("seg", i)), Sense::CLICK).on_hover_cursor(CursorIcon::PointingHand);
         let on = *value == *opt;
         if resp.clicked() {
             *value = *opt;
@@ -148,7 +152,7 @@ impl TreeRow<'_> {
     pub fn show(self, ui: &mut Ui) -> (Response, Option<Response>) {
         let p = theme::palette(ui.ctx());
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, TREE_ROW_H), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, TREE_ROW_H), Sense::CLICK);
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
         let bg = if self.active {
@@ -164,7 +168,7 @@ impl TreeRow<'_> {
         let chevron_rect = egui::Rect::from_center_size(egui::pos2(rect.min.x + indent + 6.0, rect.center().y), vec2(16.0, 16.0));
         let chevron = if self.has_children {
             let c = ui
-                .interact(chevron_rect.expand(3.0), resp.id.with("chevron"), Sense::click())
+                .interact(chevron_rect.expand(3.0), resp.id.with("chevron"), Sense::CLICK)
                 .on_hover_cursor(CursorIcon::PointingHand);
             let icon = if self.expanded { Icon::ChevronDown } else { Icon::ChevronRight };
             icons::paint(ui.painter(), icon, icons::square(chevron_rect.center(), 12.0), if c.hovered() { p.text } else { p.faint });
@@ -253,4 +257,33 @@ pub fn vsep(ui: &mut Ui) {
     let p = theme::palette(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
     ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, p.border));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Context, Event, Key, Modifiers, RawInput, Rect, pos2};
+
+    /// Bookmark's buttons must never take egui's keyboard focus. If they could, egui's
+    /// own Tab navigation would focus one (say, the sidebar toggle) and the next Enter
+    /// or Space would press it: Enter on a form field toggled the sidebar.
+    #[test]
+    fn buttons_never_take_keyboard_focus() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        // One frame: returns whether the button was clicked.
+        let frame = |events: Vec<Event>| {
+            let mut clicked = false;
+            let input = RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let mut full = ctx.run_ui(input, |ui| clicked = icon_button(ui, Icon::Sidebar, "Toggle sidebar").clicked());
+            full.textures_delta.clear();
+            clicked
+        };
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        frame(vec![]);
+        frame(key(Key::Tab)); // egui's focus navigation
+        frame(vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_none(), "Tab can't land on the button");
+        assert!(!frame(key(Key::Enter)) && !frame(key(Key::Space)), "so Enter and Space can't press it");
+    }
 }
