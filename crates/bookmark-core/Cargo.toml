@@ -1,0 +1,11 @@
+[package]
+name = "bookmark-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mupdf.workspace = true
+anyhow.workspace = true
+# Only used for one call the safe wrapper doesn't expose yet (resource-cache size).
+mupdf-sys = { version = "0.8", default-features = false }

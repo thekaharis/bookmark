@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/bookmark-core", "crates/bookmark-app", "crates/bookmark-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+bookmark-core = { path = "crates/bookmark-core" }
+# MuPDF with everything non-PDF stripped out: no JS, XPS, EPUB, HTML, OCR, system font scanning.
+mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
+anyhow = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = 3
+
+# MuPDF is C; keep it optimized even in debug builds so dev rendering isn't painfully slow.
+[profile.dev.package."*"]
+opt-level = 2

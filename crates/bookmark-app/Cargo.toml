@@ -1,0 +1,16 @@
+[package]
+name = "bookmark-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bookmark"
+path = "src/main.rs"
+
+[dependencies]
+bookmark-core.workspace = true
+anyhow.workspace = true
+# glow (OpenGL) instead of wgpu: much smaller binary and lower baseline memory.
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+rfd = { version = "0.18", default-features = false }

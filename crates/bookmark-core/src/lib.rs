@@ -1,0 +1,19 @@
+//! bookmark-core: the engine layer of Bookmark.
+//!
+//! Everything that touches MuPDF lives here, behind a small Rust API, so the GUI
+//! and CLI never deal with FFI types directly. If the engine is ever swapped,
+//! only this crate changes.
+//!
+//! Threading note: MuPDF documents are bound to the thread that opened them
+//! (the `mupdf` crate keeps a thread-local fz_context). `Doc` is therefore
+//! `!Send`; the GUI owns one on a dedicated render thread and talks to it
+//! through channels.
+
+mod cache;
+mod doc;
+pub mod ops;
+
+pub use cache::{set_thread_cache_limit, DEFAULT_CACHE_BYTES};
+
+pub use doc::{Doc, Metadata, OutlineItem, PageSize, RenderedPage};
+pub use ops::{merge, parse_ranges, split, PageRanges};

@@ -1,0 +1,87 @@
+# Bookmark: architecture and roadmap
+
+A PDF reader that opens fast, stays small in memory, and does six things well:
+view, navigate (outline/metadata), annotate (highlight + draw), merge/split,
+fill forms, and place a signature image.
+
+## Architecture
+
+```
+crates/
+  bookmark-core   Rust API over MuPDF. The only crate that touches FFI.
+                  Doc (open, page sizes, render, outline, metadata), ops (merge, split),
+                  cache (per-thread MuPDF resource-cache cap).
+  bookmark-app    The viewer (egui/eframe on OpenGL). `bookmark [file.pdf]`
+  bookmark-cli    `bm`: info, toc, merge, split, render, bench. Headless testing + scripting.
+```
+
+### Key decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| PDF engine | **MuPDF** via `mupdf` crate (0.8), built with only `base14-fonts` | Fastest and leanest engine available; covers rendering, outlines, annotations, AcroForms, page grafting and image insertion in one library. Building without JS/XPS/EPUB/HTML/OCR keeps the binary at **8.8 MB**. License is **AGPL-3.0**, so Bookmark must be open source if distributed. |
+| GUI | **egui + eframe, glow (OpenGL) backend** | Immediate mode, so no retained widget tree; repaints only on input or when a page arrives, so **0% CPU when idle**. glow instead of wgpu: smaller binary, lower baseline. |
+| Threading | One **render worker thread** owns the `Doc` | MuPDF documents are thread-bound (`!Send`). The UI never blocks: each frame it posts the wanted-page list, which *replaces* the previous one, so pages scrolled past are never rendered. |
+| Memory | Textures only for visible pages ±1 prefetch. MuPDF store capped at **32 MB** per thread (default is 256 MB) | Memory scales with window size and zoom, not with document length. |
+| Editing model | All edits go through MuPDF objects, then save **incrementally** where possible | Saving is fast and the original bytes stay intact. Annotations stay real PDF annotations, so other readers see them. |
+
+### Measured (M1 prototype, Apple Silicon, release build)
+
+| | VirtualBox manual (10 MB, 1,198 pp) | DaVinci Resolve manual (183 MB, 4,351 pp) |
+|---|---|---|
+| Open + read all page sizes | 29 ms | 424 ms |
+| Render per page @ 2× (p50 / p95) | 3.2 / 3.9 ms | 7.7 / 21 ms |
+| Peak memory, render every page (`bm bench`) | 43 MB | 132 MB (was 480 MB with MuPDF's default cache) |
+| Viewer footprint, document open | 149 MB, of which ~93 MB is the empty-window baseline (49 MB = macOS retina backing surfaces) | — |
+
+## Roadmap
+
+### M1: Fast viewer + merge/split ✅ (this prototype)
+- [x] Workspace, MuPDF build with only the features we need
+- [x] Continuous-scroll view, lazy rendering on a worker thread, stale-request dropping
+- [x] Zoom (buttons, ⌘±, pinch / ⌘-scroll, fit width) anchored on viewport centre
+- [x] Outline sidebar (click to jump, current section highlighted) and Info tab (metadata, page size)
+- [x] Page navigation: page box, ◀ ▶, ←/→, Space/PageUp/PageDown, Home/End
+- [x] Merge dialog (reorder list) and Split dialog (`1-3; 4; 5-end`, `each`), run off the UI thread
+- [x] `bm` CLI with `bench` for regression-testing speed and memory
+- [x] Open via ⌘O, drag-and-drop, or command-line argument
+
+### M2: Viewer polish and performance
+- **Tiled rendering at high zoom**: render only visible tiles. Today a page is capped at an 8192 px texture, which costs up to 256 MB at extreme zoom.
+- **Display-list cache** (`DisplayList` is `Send + Sync`) for a few pages, so re-zoom skips content-stream parsing; then **render on 2–4 threads**.
+- Low-res thumbnail pass first and the sharp pass second, so fast scrolling never shows blank pages.
+- Cancel in-flight renders via MuPDF `Cookie` when a page leaves the viewport.
+- Lazy page sizes for huge files: read `/MediaBox` from the page tree instead of loading each page (424 ms → ~50 ms).
+- Text selection + copy, search (`Page::search`) with hit highlighting, clickable links.
+- Password-protected PDFs (prompt, then `authenticate`).
+- Remember last position/zoom per file; recent files.
+- Dark mode page inversion (optional).
+
+### M3: Annotate: highlight and draw
+- Tool modes: **Select · Highlight · Pen · Eraser** (keys `V`, `H`, `P`, `E`).
+- Highlight: build quads from `TextPage` character boxes under the drag, then `add_highlight_annotation`. Also underline and strikeout.
+- Pen: collect pointer samples in page space, simplify (Ramer–Douglas–Peucker), then `add_ink_annotation`, with colour, width and opacity.
+- Select, move, delete and recolour existing annotations; undo/redo using MuPDF operations (`begin_operation`/`end_operation`).
+- Re-render only the touched page after an edit. Dirty indicator; save (incremental) and save as.
+
+### M4: Forms
+- Enumerate widgets per page (`PdfPage::widgets`) and draw hit areas over them.
+- Text fields: an egui `TextEdit` overlaid at the widget rect while editing, committed with `set_value`. Checkboxes and radio buttons toggle on click. Combo and list boxes get a dropdown.
+- Tab order between fields, a reset-form command, and an optional "flatten on save" (`bake`).
+- JavaScript (calculations/validation) stays **off** by default; behind a feature flag if ever needed.
+
+### M5: Signature (image placement)
+- Load PNG/JPEG (transparency preserved). Keep a small signature library in the config directory.
+- Place mode: ghost preview follows the cursor, then click and drag to size (aspect ratio locked).
+- Save as a **stamp annotation with an image appearance** (movable and removable later) or **flatten into page content** (`insert_image`). Default: stamp; flatten on export.
+- Explicitly *not* a cryptographic signature.
+
+### M6: Packaging
+- macOS `.app` bundle + file association for `.pdf`, then Linux/Windows builds (all supported by MuPDF and eframe).
+- CI: `cargo test`, clippy, and a `bm bench` run against a fixed corpus with memory/speed budgets that fail the build on regression.
+- Upstream a store-limit API to `mupdf-rs` and drop the `transmute` in `bookmark-core/src/cache.rs`.
+
+## Principles
+1. **Nothing runs unless something changed.** No polling, no idle animation.
+2. **Memory follows the viewport.** Any cache must be bounded and justified by a `bm bench` number.
+3. **Feature additions must pay rent.** If it's not in the six features above, it doesn't ship by default.
