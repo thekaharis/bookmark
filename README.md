@@ -11,6 +11,13 @@ compiled from source by the `mupdf-sys` crate on first build (a few minutes).
 cargo build --release
 ```
 
+macOS app bundle (with the icon from `assets/brand/icon-light.svg`):
+
+```bash
+cargo xtask bundle     # → target/release/Bookmark.app
+cargo xtask icons      # re-render Bookmark.icns + icon-256.png after changing the logo
+```
+
 ## Run
 
 ```bash

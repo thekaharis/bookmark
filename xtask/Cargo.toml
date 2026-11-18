@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Build helpers, run with `cargo xtask <cmd>`. Not part of the app.
+[dependencies]
+anyhow.workspace = true
+resvg = { version = "0.50", default-features = false }

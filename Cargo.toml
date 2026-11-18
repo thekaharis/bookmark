@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/bookmark-core", "crates/bookmark-app", "crates/bookmark-cli"]
+members = ["crates/bookmark-core", "crates/bookmark-app", "crates/bookmark-cli", "xtask"]
+# `cargo build` at the root skips the build helpers.
+default-members = ["crates/bookmark-core", "crates/bookmark-app", "crates/bookmark-cli"]
 
 [workspace.package]
 version = "0.1.0"
