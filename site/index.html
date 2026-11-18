@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bookmark, a lightning-fast PDF reader</title>
+<meta name="description" content="Bookmark is a lightning-fast, minimal PDF reader for macOS. Opens instantly, stays light on memory, and keeps out of your way.">
+<meta property="og:title" content="Bookmark">
+<meta property="og:description" content="A lightning-fast PDF reader.">
+<meta property="og:image" content="img/read-light.webp">
+<meta name="theme-color" content="#fbfbfa">
+<meta name="color-scheme" content="light only">
+<link rel="icon" href="img/icon-256.png">
+<link rel="apple-touch-icon" href="img/icon-256.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300..700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="#top" aria-label="Bookmark home">
+    <img src="img/icon-256.png" width="28" height="28" alt="">
+    <span>Bookmark</span>
+  </a>
+  <nav class="nav-end" aria-label="Main">
+    <a class="link" href="https://github.com/thekaharis/bookmark">Source</a>
+    <a class="btn btn-sm" href="https://github.com/thekaharis/bookmark/releases/latest">Download</a>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <h1>A lightning-fast<br>PDF reader.</h1>
+    <p class="sub">Opens before you blink. Weighs next to nothing.</p>
+    <div class="actions">
+      <a class="btn" href="https://github.com/thekaharis/bookmark/releases/latest">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 8.5c0-1.6 1.3-2.4 1.4-2.4-.8-1.1-2-1.3-2.4-1.3-1-.1-2 .6-2.5.6s-1.3-.6-2.2-.6C4.4 4.8 3.3 5.5 2.7 6.6c-1.2 2.1-.3 5.2.9 6.9.6.8 1.2 1.7 2.1 1.7.8 0 1.2-.5 2.2-.5s1.3.5 2.2.5c.9 0 1.5-.8 2-1.7.7-1 .9-1.9 1-2-.1 0-1.9-.7-1.9-3ZM9.6 3.6c.5-.6.8-1.3.7-2.1-.7 0-1.5.5-2 1-.4.5-.8 1.3-.7 2.1.8.1 1.5-.4 2-1Z"/></svg>
+        Download for macOS
+      </a>
+      <a class="btn btn-ghost" href="https://github.com/thekaharis/bookmark">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 .2a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.5.8.5 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 .2Z"/></svg>
+        View source
+      </a>
+    </div>
+    <p class="fine">Free and open source.</p>
+  </section>
+
+  <figure class="stage">
+    <svg class="ribbon" viewBox="0 0 94 236" aria-hidden="true"><path d="M0 0H94V236L47 198L0 236Z"/></svg>
+    <img src="img/read-light.webp" width="2000" height="1281" alt="Bookmark showing a chapter of a book, with its contents on the left and open tabs on the right." fetchpriority="high">
+  </figure>
+
+  <section class="features" aria-labelledby="h-features">
+    <h2 id="h-features">Everything you need.<br><span>Nothing you don’t.</span></h2>
+
+    <div class="tabs" role="tablist" aria-label="Features">
+      <button role="tab" id="t-read" aria-controls="p-read" aria-selected="true">Read</button>
+      <button role="tab" id="t-find" aria-controls="p-find" aria-selected="false" tabindex="-1">Find</button>
+      <button role="tab" id="t-mark" aria-controls="p-mark" aria-selected="false" tabindex="-1">Highlight</button>
+      <button role="tab" id="t-fill" aria-controls="p-fill" aria-selected="false" tabindex="-1">Fill forms</button>
+      <button role="tab" id="t-tabs" aria-controls="p-tabs" aria-selected="false" tabindex="-1">Tabs</button>
+      <button role="tab" id="t-merge" aria-controls="p-merge" aria-selected="false" tabindex="-1">Merge</button>
+    </div>
+
+    <div class="panel" role="tabpanel" id="p-read" aria-labelledby="t-read">
+      <img src="img/scroll-light.webp" width="2000" height="1281" alt="A book open in Bookmark at chapter two, with its chapters listed on the left." loading="lazy">
+      <p>Smooth, continuous scrolling with every chapter one click away. Reopen a file and you’re back on the page you left.</p>
+    </div>
+    <div class="panel" role="tabpanel" id="p-find" aria-labelledby="t-find" hidden>
+      <img src="img/find-light.webp" width="2000" height="1281" alt="The quick-open window listing recent files." loading="lazy">
+      <p>Type a few letters and the right file jumps to the top. “qrep” finds Quarterly Report.</p>
+    </div>
+    <div class="panel" role="tabpanel" id="p-mark" aria-labelledby="t-mark" hidden>
+      <img src="img/mark-light.webp" width="2000" height="1281" alt="Yellow and green highlights and a hand-drawn circle on a page." loading="lazy">
+      <p>Highlight in five colours, draw in the margins, undo anything. Your marks show up in every other PDF reader too.</p>
+    </div>
+    <div class="panel" role="tabpanel" id="p-fill" aria-labelledby="t-fill" hidden>
+      <img src="img/fill-light.webp" width="2000" height="1281" alt="A form with the email field in focus while the rest of the page dims." loading="lazy">
+      <p>Click a field and it lifts into focus. Press Tab to glide to the next one.</p>
+    </div>
+    <div class="panel" role="tabpanel" id="p-tabs" aria-labelledby="t-tabs" hidden>
+      <img src="img/tabs-light.webp" width="2000" height="1281" alt="Three documents open as tabs down the right-hand side." loading="lazy">
+      <p>Keep as many documents open as you like, stacked neatly down the side.</p>
+    </div>
+    <div class="panel" role="tabpanel" id="p-merge" aria-labelledby="t-merge" hidden>
+      <img src="img/merge-light.webp" width="2000" height="1281" alt="The merge window with three files listed in order." loading="lazy">
+      <p>Combine PDFs into one, or split one into several. A couple of clicks either way.</p>
+    </div>
+  </section>
+
+  <section class="traits" aria-label="Why Bookmark">
+    <div>
+      <h3>Instant</h3>
+      <p>Even a thousand-page manual opens in the blink of an eye.</p>
+    </div>
+    <div>
+      <h3>Featherlight</h3>
+      <p>Uses a fraction of the memory, and goes completely still when you’re not using it.</p>
+    </div>
+    <div>
+      <h3>Keyboard-first</h3>
+      <p>Scroll, search and jump around without reaching for the mouse.</p>
+    </div>
+  </section>
+
+  <section class="cta">
+    <h2>Open something good.</h2>
+    <div class="actions">
+      <a class="btn" href="https://github.com/thekaharis/bookmark/releases/latest">Download for macOS</a>
+      <a class="btn btn-ghost" href="https://github.com/thekaharis/bookmark">View source</a>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>Bookmark</span>
+  <span>Open source under AGPL-3.0</span>
+</footer>
+
+<script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,136 @@
+/* Bookmark landing page. Light only, set in Geist.
+   Colours follow the app's light theme and the ribbon blue of its logo. */
+
+:root {
+  --bg: #fbfbfa;
+  --panel: #f1f0ed;
+  --line: #e4e2de;
+  --ink: #1c1c1a;
+  --text: #4a4945;
+  --muted: #8a8882;
+  --ribbon: #4f6d8c;
+  --ribbon-dark: #425d79;
+  --sans: "Geist", ui-sans-serif, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  color-scheme: light;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 17px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+img { display: block; max-width: 100%; height: auto; }
+figure { margin: 0; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--ribbon); outline-offset: 3px; border-radius: 6px; }
+h1, h2, h3 { color: var(--ink); margin: 0; font-weight: 500; text-wrap: balance; }
+p { margin: 0; }
+
+/* Nav */
+.nav {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; justify-content: space-between;
+  max-width: 1200px; margin: 0 auto; padding: 14px 24px;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 550; color: var(--ink); letter-spacing: -.01em; }
+.brand img { width: 28px; height: 28px; }
+.nav-end { display: flex; align-items: center; gap: 22px; font-size: 15px; }
+.link { color: var(--muted); transition: color .15s; }
+.link:hover { color: var(--ink); }
+
+/* Buttons */
+.actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 9px; height: 46px; padding: 0 22px;
+  font-size: 15.5px; font-weight: 500; white-space: nowrap;
+  color: #fff; background: var(--ribbon); border-radius: 10px;
+  transition: background-color .15s;
+}
+.btn:hover { background: var(--ribbon-dark); }
+.btn svg { width: 16px; height: 16px; fill: currentColor; margin-top: -1px; }
+.btn-ghost { color: var(--ink); background: var(--panel); }
+.btn-ghost:hover { background: var(--line); }
+.btn-sm { height: 34px; padding: 0 14px; font-size: 14px; border-radius: 8px; }
+
+/* Hero */
+.hero { text-align: center; padding: clamp(64px, 11vw, 136px) 24px 0; }
+h1 {
+  font-size: clamp(2.8rem, 8vw, 5.6rem); line-height: .98; letter-spacing: -.045em; font-weight: 600;
+}
+.sub { margin: 22px auto 36px; font-size: clamp(1.1rem, 2vw, 1.3rem); color: var(--muted); letter-spacing: -.01em; }
+.fine { margin-top: 16px; font-size: 14px; color: var(--muted); }
+
+.stage {
+  position: relative; max-width: 1140px; margin: clamp(56px, 8vw, 96px) auto 0; padding: 0 24px;
+}
+.stage img {
+  width: 100%; border-radius: 14px; background: var(--panel);
+  box-shadow: 0 0 0 1px var(--line), 0 40px 80px -40px rgba(40, 35, 25, .35), 0 12px 24px -12px rgba(40, 35, 25, .12);
+}
+.ribbon {
+  position: absolute; z-index: 1; top: -1px; right: calc(24px + (100% - 48px) * .27); width: clamp(26px, 3.6vw, 44px); height: auto;
+  fill: var(--ribbon); transform-origin: top;
+  filter: drop-shadow(0 6px 8px rgba(40, 50, 70, .22));
+  animation: drop .9s cubic-bezier(.2, .9, .25, 1.15) .3s both;
+}
+@keyframes drop { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+
+/* Features */
+.features { max-width: 1140px; margin: 0 auto; padding: clamp(96px, 14vw, 168px) 24px 0; text-align: center; }
+h2 { font-size: clamp(2rem, 5vw, 3.4rem); line-height: 1.04; letter-spacing: -.04em; font-weight: 600; }
+h2 span { color: #b4b2ac; }
+.tabs {
+  display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 2px; margin: 40px auto 28px;
+  padding: 4px; background: var(--panel); border-radius: 12px;
+}
+.tabs [role="tab"] { padding: 8px 16px; border-radius: 9px; font-size: 15px; color: var(--muted); transition: color .15s, background-color .15s; }
+.tabs [role="tab"]:hover { color: var(--ink); }
+.tabs [role="tab"][aria-selected="true"] { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.06), 0 0 0 1px rgba(0,0,0,.03); }
+.panel img {
+  width: 100%; border-radius: 14px; box-shadow: 0 0 0 1px var(--line), 0 24px 60px -36px rgba(40, 35, 25, .35);
+  animation: fade .3s ease both;
+}
+.panel p { max-width: 34em; margin: 28px auto 0; font-size: 1.12rem; color: var(--text); }
+@keyframes fade { from { opacity: .4; } to { opacity: 1; } }
+
+/* Traits */
+.traits {
+  max-width: 1140px; margin: 0 auto; padding: clamp(96px, 13vw, 152px) 24px 0;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px;
+}
+.traits div { border-top: 1px solid var(--line); padding-top: 22px; }
+.traits h3 { font-size: 1.25rem; letter-spacing: -.02em; margin-bottom: 8px; }
+.traits p { color: var(--muted); max-width: 22em; }
+
+/* Closing call to action */
+.cta { text-align: center; padding: clamp(112px, 15vw, 184px) 24px clamp(96px, 12vw, 144px); }
+.cta h2 { margin-bottom: 32px; }
+
+.foot {
+  max-width: 1140px; margin: 0 auto; padding: 24px; border-top: 1px solid var(--line);
+  display: flex; justify-content: space-between; gap: 16px; font-size: 14px; color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .traits { grid-template-columns: 1fr; gap: 28px; }
+  .tabs { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; justify-content: flex-start; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs [role="tab"] { padding: 7px 12px; font-size: 14px; white-space: nowrap; flex: none; }
+  .stage, .features, .traits, .foot { padding-left: 16px; padding-right: 16px; }
+  .stage img, .panel img { border-radius: 8px; }
+  .ribbon { right: calc(16px + (100% - 32px) * .27); }
+  .nav { padding: 12px 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
