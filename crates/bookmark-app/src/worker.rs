@@ -1,11 +1,16 @@
 //! The render thread.
 //!
-//! MuPDF documents can't cross threads, so one worker thread owns the open
-//! document. The UI thread never blocks on it: it posts the list of pages it
-//! currently wants (most important first) and picks up finished pages from a
-//! channel. Posting a new list *replaces* the old one, so pages that scrolled
-//! out of view before being rendered are simply never rendered.
+//! MuPDF documents can't cross threads, so one worker thread owns every open
+//! document (one per tab). They share a single MuPDF resource cache, so extra
+//! tabs cost only their parsed structure, not another cache.
+//!
+//! The UI thread never blocks on the worker: it posts the pages it currently
+//! wants (active tab only, most important first) and picks up finished pages
+//! from a channel. Posting a new list *replaces* the old one, so pages that
+//! scrolled out of view, or belong to a tab you switched away from, are simply
+//! never rendered.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,10 +19,12 @@ use std::thread;
 use bookmark_core::{Doc, Metadata, OutlineItem, PageSize, RenderedPage};
 use eframe::egui;
 
+/// Identifies an open document. Assigned by the UI, one per tab.
+pub type DocId = u64;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Job {
-    /// Which opened document this job belongs to; stale jobs are dropped.
-    pub doc_gen: u64,
+    pub doc: DocId,
     pub page: usize,
     /// Device pixels per PDF point.
     pub scale: f32,
@@ -25,16 +32,24 @@ pub struct Job {
 
 #[allow(clippy::large_enum_variant)] // Opened is sent once per document
 pub enum Event {
-    Opened { doc_gen: u64, path: PathBuf, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata },
+    Opened { doc: DocId, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata },
+    OpenFailed { doc: DocId, error: String },
     Rendered { job: Job, page: RenderedPage },
-    Failed(String),
+    RenderFailed { job: Job, error: String },
 }
 
 #[derive(Default)]
 struct Inbox {
-    open: Option<PathBuf>,
+    open: Vec<(DocId, PathBuf)>,
+    close: Vec<DocId>,
     jobs: Vec<Job>,
     quit: bool,
+}
+
+impl Inbox {
+    fn idle(&self) -> bool {
+        self.open.is_empty() && self.close.is_empty() && self.jobs.is_empty()
+    }
 }
 
 pub struct Worker {
@@ -57,12 +72,26 @@ impl Worker {
         Self { inbox, events, handle: Some(handle) }
     }
 
-    pub fn open(&self, path: PathBuf) {
+    fn with_inbox(&self, f: impl FnOnce(&mut Inbox)) {
         let (lock, cv) = &*self.inbox;
-        let mut inbox = lock.lock().unwrap();
-        inbox.open = Some(path);
-        inbox.jobs.clear();
+        f(&mut lock.lock().unwrap());
         cv.notify_one();
+    }
+
+    pub fn open(&self, doc: DocId, path: PathBuf) {
+        self.with_inbox(|i| i.open.push((doc, path)));
+    }
+
+    pub fn close(&self, doc: DocId) {
+        self.with_inbox(|i| {
+            // Not opened yet? Then just forget the request.
+            let before = i.open.len();
+            i.open.retain(|(d, _)| *d != doc);
+            if i.open.len() == before {
+                i.close.push(doc);
+            }
+            i.jobs.retain(|j| j.doc != doc);
+        });
     }
 
     /// Replace the wanted-page list. Cheap to call every frame.
@@ -78,57 +107,62 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.inbox;
-            lock.lock().unwrap().quit = true;
-            cv.notify_one();
-        }
+        self.with_inbox(|i| i.quit = true);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 }
 
+enum Task {
+    Close(Vec<DocId>),
+    Open(DocId, PathBuf),
+    Render(Job),
+}
+
 fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Context) {
     bookmark_core::set_thread_cache_limit(bookmark_core::DEFAULT_CACHE_BYTES);
 
-    let mut doc: Option<Doc> = None;
-    let mut doc_gen = 0u64;
+    let mut docs: HashMap<DocId, Doc> = HashMap::new();
     let (lock, cv) = &*inbox;
 
     loop {
-        // Wait for something to do.
-        let (open, job) = {
-            let mut g = cv
-                .wait_while(lock.lock().unwrap(), |i| !i.quit && i.open.is_none() && i.jobs.is_empty())
-                .unwrap();
+        // Priority: free memory first, then open (so tabs appear quickly), then render.
+        let task = {
+            let mut g = cv.wait_while(lock.lock().unwrap(), |i| !i.quit && i.idle()).unwrap();
             if g.quit {
                 return;
             }
-            match g.open.take() {
-                Some(p) => (Some(p), None),
-                None => (None, Some(g.jobs.remove(0))),
+            if !g.close.is_empty() {
+                Task::Close(std::mem::take(&mut g.close))
+            } else if !g.open.is_empty() {
+                let (d, p) = g.open.remove(0);
+                Task::Open(d, p)
+            } else {
+                Task::Render(g.jobs.remove(0))
             }
         };
 
-        let event = if let Some(path) = open {
-            doc = None; // free the previous document before loading the next
-            match load(&path) {
-                Ok((d, sizes, outline, meta)) => {
-                    doc_gen += 1;
-                    doc = Some(d);
-                    Event::Opened { doc_gen, path, sizes, outline, meta }
+        let event = match task {
+            Task::Close(ids) => {
+                for id in ids {
+                    docs.remove(&id);
                 }
-                Err(e) => Event::Failed(format!("{e:#}")),
+                continue;
             }
-        } else {
-            let job = job.unwrap();
-            match &doc {
-                Some(d) if job.doc_gen == doc_gen => match d.render(job.page, job.scale) {
+            Task::Open(doc, path) => match load(&path) {
+                Ok((d, sizes, outline, meta)) => {
+                    docs.insert(doc, d);
+                    Event::Opened { doc, sizes, outline, meta }
+                }
+                Err(e) => Event::OpenFailed { doc, error: format!("{e:#}") },
+            },
+            Task::Render(job) => {
+                let Some(d) = docs.get(&job.doc) else { continue };
+                match d.render(job.page, job.scale) {
                     Ok(page) => Event::Rendered { job, page },
-                    Err(e) => Event::Failed(format!("page {}: {e:#}", job.page + 1)),
-                },
-                _ => continue, // stale job from a previous document
+                    Err(e) => Event::RenderFailed { job, error: format!("{e:#}") },
+                }
             }
         };
 

@@ -2,6 +2,7 @@
 
 mod devshot;
 mod icons;
+mod tabs;
 mod theme;
 mod tools;
 mod viewer;
@@ -11,11 +12,12 @@ mod worker;
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // Every command-line argument opens as a tab.
+    let initial: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Bookmark")
-        .with_inner_size([1100.0, 760.0])
+        .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([560.0, 400.0])
         .with_drag_and_drop(true);
     // Shown in the Dock when run outside the .app bundle (the bundle uses Bookmark.icns).

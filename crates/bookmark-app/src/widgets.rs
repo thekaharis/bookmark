@@ -195,7 +195,8 @@ fn bg_or(bg: Color32, p: Palette) -> Color32 {
     if bg == Color32::TRANSPARENT { p.pane } else { bg }
 }
 
-fn fade_right(ui: &Ui, rect: egui::Rect, to: Color32) {
+/// Soft fade to `to` across `rect`, used to end truncated text gracefully.
+pub fn fade_right(ui: &Ui, rect: egui::Rect, to: Color32) {
     let mut mesh = egui::Mesh::default();
     let clear = to.gamma_multiply(0.0);
     mesh.colored_vertex(rect.left_top(), clear);

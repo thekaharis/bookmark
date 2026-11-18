@@ -3,39 +3,37 @@
 //! Layout (all surfaces are soft, rounded panes on the window background):
 //!
 //! ```text
-//!  ● ● ●  [▤]  file.pdf › Chapter › Section              [open][merge][split][◐]
-//!  ╭ sidebar ───────╮ ╭ canvas ─────────────────────────────────────────────╮
-//!  │ Contents│Info  │ │                    pages                            │
-//!  │ ⌕ Filter       │ │                                                     │
-//!  │ tree…          │ │            ╭ ‹ 20 / 1198 › │ − 100% + ↔ ╮           │
-//!  ╰────────────────╯ ╰─────────────────────────────────────────────────────╯
+//!  ● ● ●  [▤]  file.pdf › Chapter › Section          [open][merge][split][◐][▥]
+//!  ╭ sidebar ──────╮ ╭ canvas ─────────────────────────────╮ ╭ tabs ─────────╮
+//!  │ Contents│Info │ │                pages                │ │ OPEN 3      + │
+//!  │ ⌕ Filter      │ │                                     │ │ ▌▢ manual.pdf │
+//!  │ tree…         │ │      ╭ ‹ 20 / 1198 › │ − 100% + ↔ ╮ │ │  ▢ notes.pdf  │
+//!  ╰───────────────╯ ╰─────────────────────────────────────╯ ╰───────────────╯
 //! ```
 //!
-//! Memory model: only pages inside (or just around) the viewport have a
-//! texture. Everything else is a size in a `Vec`, so memory scales with window
-//! size and zoom, not with document length.
+//! Memory model: only the active tab has page textures, and only for pages in
+//! or right around the viewport. Background tabs keep just their layout, so
+//! memory scales with window size and zoom, not with document length or the
+//! number of tabs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use bookmark_core::{Metadata, OutlineItem, PageSize};
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Order, Rect, RichText,
     Sense, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, Theme, Vec2, epaint::RectShape, pos2, vec2,
 };
 
-use eframe::egui::emath::GuiRounding;
-
 use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
+use crate::tabs::{self, DocState, MIN_ZOOM, OpenDoc, Tab, TabAction};
 use crate::theme::{self, GUTTER, Palette, RADIUS_PAGE, RADIUS_PANE, TITLEBAR_H, TRAFFIC_LIGHTS_W};
 use crate::tools::{MergeDialog, SplitDialog};
 use crate::widgets::{self, TREE_ROW_H, TreeRow, icon_button, icon_toggle};
-use crate::worker::{Event, Job, Worker};
+use crate::worker::{DocId, Event, Job, Worker};
 
-const GAP: f32 = 16.0;
-const MARGIN: f32 = 28.0;
 /// Horizontal room left around the page in fit-width mode.
 const SIDE_MARGIN: f32 = 44.0;
 /// Fit-width never zooms past this; wide windows get a centred column instead of giant text.
@@ -44,77 +42,7 @@ const MAX_FIT_ZOOM: f32 = 1.5;
 const PREFETCH: usize = 1;
 /// Largest texture side we render. Beyond this, deep zoom needs tiling (roadmap M2).
 const MAX_TEX_SIDE: f32 = 8192.0;
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
 const TOAST_SECS: f64 = 4.5;
-
-struct OpenDoc {
-    doc_gen: u64,
-    path: PathBuf,
-    sizes: Vec<PageSize>,
-    outline: Vec<OutlineItem>,
-    /// Parent index of each outline item, and whether it has children.
-    parent: Vec<Option<usize>>,
-    has_children: Vec<bool>,
-    meta: Metadata,
-    /// Top of each page in content coordinates at `layout_zoom`.
-    tops: Vec<f32>,
-    content: Vec2,
-    layout_zoom: f32,
-}
-
-impl OpenDoc {
-    fn new(doc_gen: u64, path: PathBuf, sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata) -> Self {
-        let mut parent = vec![None; outline.len()];
-        let mut has_children = vec![false; outline.len()];
-        let mut stack: Vec<usize> = Vec::new();
-        for (i, item) in outline.iter().enumerate() {
-            while stack.last().is_some_and(|&s| outline[s].depth >= item.depth) {
-                stack.pop();
-            }
-            if let Some(&p) = stack.last() {
-                parent[i] = Some(p);
-                has_children[p] = true;
-            }
-            stack.push(i);
-        }
-        Self { doc_gen, path, sizes, outline, parent, has_children, meta, tops: Vec::new(), content: Vec2::ZERO, layout_zoom: 0.0 }
-    }
-
-    fn relayout(&mut self, zoom: f32) {
-        self.tops.clear();
-        let mut y = MARGIN;
-        let mut w: f32 = 0.0;
-        for s in &self.sizes {
-            self.tops.push(y);
-            y += s.height * zoom + GAP;
-            w = w.max(s.width * zoom);
-        }
-        self.content = vec2(w + 2.0 * MARGIN, y - GAP + MARGIN + 56.0); // room for the floating pill
-        self.layout_zoom = zoom;
-    }
-
-    fn max_page_width(&self) -> f32 {
-        self.sizes.iter().map(|s| s.width).fold(0.0, f32::max)
-    }
-
-    /// Index of the page under content-space y.
-    fn page_at(&self, y: f32) -> usize {
-        self.tops.partition_point(|&t| t <= y).saturating_sub(1)
-    }
-
-    fn ancestors(&self, mut i: usize) -> impl Iterator<Item = usize> + '_ {
-        std::iter::from_fn(move || {
-            let p = self.parent[i]?;
-            i = p;
-            Some(p)
-        })
-    }
-
-    fn file_name(&self) -> String {
-        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    }
-}
 
 struct PageTex {
     tex: TextureHandle,
@@ -136,24 +64,20 @@ struct Toast {
 
 pub struct Viewer {
     worker: Worker,
-    doc: Option<OpenDoc>,
-    textures: HashMap<usize, PageTex>,
+    tabs: Vec<Tab>,
+    active: Option<DocId>,
+    next_id: DocId,
 
-    zoom: f32,
-    fit_width: bool,
-    scroll: Vec2,
-    pending_scroll: Option<Vec2>,
-    current_page: usize,
-    page_input: String,
+    /// Page textures of the active tab only.
+    textures: HashMap<usize, PageTex>,
+    textures_for: Option<DocId>,
     /// True when every visible page has a sharp texture.
     idle: bool,
+    window_title: String,
 
     sidebar_open: bool,
+    tabs_open: bool,
     side_tab: SideTab,
-    filter: String,
-    expanded: HashSet<usize>,
-    last_active: Option<usize>,
-    tree_scroll_to: Option<f32>,
 
     merge: MergeDialog,
     split: SplitDialog,
@@ -165,34 +89,25 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
         theme::install(&cc.egui_ctx);
         let shot = DevShot::from_env();
         if let Some(t) = shot.as_ref().and_then(|s| s.theme) {
             cc.egui_ctx.set_theme(t);
         }
-        let worker = Worker::spawn(cc.egui_ctx.clone());
-        if let Some(p) = initial {
-            worker.open(p);
-        }
         let (status_tx, status_rx) = mpsc::channel();
         let mut v = Self {
-            worker,
-            doc: None,
+            worker: Worker::spawn(cc.egui_ctx.clone()),
+            tabs: Vec::new(),
+            active: None,
+            next_id: 1,
             textures: HashMap::new(),
-            zoom: 1.0,
-            fit_width: true,
-            scroll: Vec2::ZERO,
-            pending_scroll: None,
-            current_page: 0,
-            page_input: String::new(),
+            textures_for: None,
             idle: true,
+            window_title: String::new(),
             sidebar_open: true,
+            tabs_open: true,
             side_tab: SideTab::Contents,
-            filter: String::new(),
-            expanded: HashSet::new(),
-            last_active: None,
-            tree_scroll_to: None,
             merge: MergeDialog::default(),
             split: SplitDialog::default(),
             toasts: Vec::new(),
@@ -203,12 +118,70 @@ impl Viewer {
         if let Some(tab) = v.shot.as_ref().and_then(|s| s.tab) {
             v.side_tab = tab;
         }
+        v.open_paths(initial);
         v
     }
 
-    fn open_dialog(&self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
-            self.worker.open(p);
+    // -------------------------------------------------------------------- tabs
+
+    fn active_idx(&self) -> Option<usize> {
+        let id = self.active?;
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn tab(&self) -> Option<&Tab> {
+        self.active_idx().map(|i| &self.tabs[i])
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.active_idx().map(|i| &mut self.tabs[i])
+    }
+
+    /// Open files as tabs (after the active one). Already-open files are just focused.
+    /// The first file of the batch becomes the active tab.
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut focus = None;
+        let mut insert_at = self.active_idx().map_or(self.tabs.len(), |i| i + 1);
+        for path in paths {
+            let path = path.canonicalize().unwrap_or(path);
+            if let Some(t) = self.tabs.iter().find(|t| t.path == path) {
+                focus.get_or_insert(t.id);
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.worker.open(id, path.clone());
+            self.tabs.insert(insert_at, Tab::new(id, path));
+            insert_at += 1;
+            focus.get_or_insert(id);
+        }
+        if focus.is_some() {
+            self.active = focus;
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
+            self.open_paths(paths);
+        }
+    }
+
+    fn close_tab(&mut self, id: DocId) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        self.worker.close(id);
+        self.tabs.remove(i);
+        if self.active == Some(id) {
+            // Focus the tab that slid into this slot, or the one above it.
+            self.active = self.tabs.get(i).or_else(|| i.checked_sub(1).and_then(|j| self.tabs.get(j))).map(|t| t.id);
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        if let Some(i) = self.active_idx()
+            && n > 1
+        {
+            self.active = Some(self.tabs[(i as isize + delta).rem_euclid(n) as usize].id);
         }
     }
 
@@ -217,58 +190,27 @@ impl Viewer {
         self.toasts.push(Toast { text, error, born: ctx.input(|i| i.time) });
     }
 
-    fn jump_to(&mut self, page: usize, top_pt: Option<f32>) {
-        if let Some(doc) = &self.doc {
-            let page = page.min(doc.sizes.len().saturating_sub(1));
-            if doc.layout_zoom != self.zoom || doc.tops.is_empty() {
-                // Layout not ready yet; approximate. Corrected next frame by the user scrolling.
-                return;
-            }
-            let y = doc.tops[page] + top_pt.unwrap_or(0.0) * self.zoom - MARGIN + 8.0;
-            self.pending_scroll = Some(vec2(self.scroll.x, y.max(0.0)));
-        }
-    }
-
-    fn set_zoom(&mut self, z: f32, viewport_h: f32) {
-        let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
-        if (z - self.zoom).abs() < f32::EPSILON {
-            return;
-        }
-        // Keep the point at the viewport centre fixed while zooming.
-        let ratio = z / self.zoom;
-        let centre = self.scroll.y + viewport_h / 2.0;
-        self.pending_scroll = Some(vec2(self.scroll.x * ratio, (centre * ratio - viewport_h / 2.0).max(0.0)));
-        self.zoom = z;
-    }
-
-    fn active_outline(&self) -> Option<usize> {
-        let doc = self.doc.as_ref()?;
-        doc.outline.iter().rposition(|o| o.page.is_some_and(|p| p <= self.current_page))
-    }
-
     // ------------------------------------------------------------------ events
 
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.worker.events.try_recv() {
             match ev {
-                Event::Opened { doc_gen, path, sizes, outline, meta } => {
-                    let doc = OpenDoc::new(doc_gen, path, sizes, outline, meta);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — Bookmark", doc.file_name())));
-                    self.textures.clear();
-                    self.doc = Some(doc);
-                    self.fit_width = true;
-                    self.scroll = Vec2::ZERO;
-                    self.pending_scroll = Some(Vec2::ZERO);
-                    self.current_page = 0;
-                    self.expanded.clear();
-                    self.last_active = None;
-                    self.filter.clear();
-                    self.split.ranges.clear();
+                Event::Opened { doc, sizes, outline, meta } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        t.state = DocState::Ready(OpenDoc::new(sizes, outline, meta));
+                        t.pending_scroll = Some(Vec2::ZERO);
+                    }
+                }
+                Event::OpenFailed { doc, error } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        let name = t.name();
+                        t.state = DocState::Failed(error.clone());
+                        self.toast(ctx, format!("Error: couldn't open {name}: {error}"));
+                    }
                 }
                 Event::Rendered { job, page } => {
-                    let Some(doc) = &self.doc else { continue };
-                    if job.doc_gen != doc.doc_gen {
-                        continue;
+                    if self.active != Some(job.doc) || self.textures_for != Some(job.doc) {
+                        continue; // tab switched away while rendering
                     }
                     let image = egui::ColorImage::from_rgb([page.width as usize, page.height as usize], &page.rgb);
                     let bytes = page.width as usize * page.height as usize * 4;
@@ -285,78 +227,151 @@ impl Viewer {
                         }
                     }
                 }
-                Event::Failed(msg) => self.toast(ctx, format!("Error: {msg}")),
+                Event::RenderFailed { job, error } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == job.doc) {
+                        t.failed_pages.insert(job.page);
+                    }
+                    self.toast(ctx, format!("Error: page {}: {error}", job.page + 1));
+                }
             }
         }
         while let Ok(msg) = self.status_rx.try_recv() {
             self.toast(ctx, msg);
         }
+
+        let title = self.tab().map_or_else(|| "Bookmark".to_owned(), |t| format!("{} — Bookmark", t.name()));
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, viewport: Vec2) {
-        let mut zoom_to: Option<f32> = None;
-        let mut scroll_by = 0.0;
-        let mut go_page: Option<usize> = None;
-        let mut open = false;
-        let n: usize = self.doc.as_ref().map_or(0, |d| d.sizes.len());
+        #[derive(Default)]
+        struct Wants {
+            open: bool,
+            close: bool,
+            cycle: isize,
+            nth_tab: Option<usize>,
+            zoom_by: Option<f32>,
+            fit: bool,
+            scroll_by: f32,
+            go: Option<GoPage>,
+        }
+        enum GoPage {
+            Next,
+            Prev,
+            First,
+            Last,
+        }
+        let mut w = Wants::default();
         let typing = ctx.text_edit_focused();
+        let mut dropped = Vec::new();
 
         ctx.input_mut(|i| {
-            if let Some(path) = i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()) {
-                self.worker.open(path);
-            }
-            open = i.consume_key(Modifiers::COMMAND, Key::O);
-            if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
-                zoom_to = Some(self.zoom * 1.25);
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::Minus) {
-                zoom_to = Some(self.zoom / 1.25);
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::Num0) {
-                self.fit_width = true;
+            dropped = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            w.open = i.consume_key(Modifiers::COMMAND, Key::O);
+            w.close = i.consume_key(Modifiers::COMMAND, Key::W);
+            // Shift variants first: egui matches ⌘B loosely, so ⌘⇧B would also fire it.
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::B) {
+                self.tabs_open = !self.tabs_open;
             }
             if i.consume_key(Modifiers::COMMAND, Key::B) {
                 self.sidebar_open = !self.sidebar_open;
             }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)
+                || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket)
+            {
+                w.cycle = -1;
+            } else if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseBracket) {
+                w.cycle = 1;
+            }
+            let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            for (n, k) in digits.into_iter().enumerate() {
+                if i.consume_key(Modifiers::COMMAND, k) {
+                    w.nth_tab = Some(if n == 8 { usize::MAX } else { n }); // ⌘9 = last tab
+                }
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
+                w.zoom_by = Some(1.25);
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+                w.zoom_by = Some(1.0 / 1.25);
+            }
+            w.fit = i.consume_key(Modifiers::COMMAND, Key::Num0);
             let dz = i.zoom_delta();
             if (dz - 1.0).abs() > 1e-4 {
-                zoom_to = Some(self.zoom * dz);
+                w.zoom_by = Some(dz);
             }
             if typing {
                 return;
             }
             if i.consume_key(Modifiers::NONE, Key::PageDown) || i.consume_key(Modifiers::NONE, Key::Space) {
-                scroll_by = viewport.y * 0.85;
+                w.scroll_by = viewport.y * 0.85;
             }
             if i.consume_key(Modifiers::NONE, Key::PageUp) || i.consume_key(Modifiers::SHIFT, Key::Space) {
-                scroll_by = -viewport.y * 0.85;
+                w.scroll_by = -viewport.y * 0.85;
             }
             if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
-                go_page = Some((self.current_page + 1).min(n.saturating_sub(1)));
+                w.go = Some(GoPage::Next);
             }
             if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-                go_page = Some(self.current_page.saturating_sub(1));
+                w.go = Some(GoPage::Prev);
             }
             if i.consume_key(Modifiers::NONE, Key::Home) {
-                go_page = Some(0);
+                w.go = Some(GoPage::First);
             }
             if i.consume_key(Modifiers::NONE, Key::End) {
-                go_page = Some(n.saturating_sub(1));
+                w.go = Some(GoPage::Last);
             }
         });
 
-        if open {
+        if !dropped.is_empty() {
+            self.open_paths(dropped);
+        }
+        if w.open {
             self.open_dialog();
         }
-        if let Some(z) = zoom_to {
-            self.fit_width = false;
-            self.set_zoom(z, viewport.y);
+        if w.close
+            && let Some(id) = self.active
+        {
+            self.close_tab(id);
         }
-        if scroll_by != 0.0 {
-            self.pending_scroll = Some(vec2(self.scroll.x, (self.scroll.y + scroll_by).max(0.0)));
+        if w.cycle != 0 {
+            self.cycle_tab(w.cycle);
         }
-        if let Some(p) = go_page {
-            self.jump_to(p, None);
+        if let Some(n) = w.nth_tab
+            && let Some(t) = self.tabs.get(n.min(self.tabs.len().saturating_sub(1)))
+        {
+            self.active = Some(t.id);
+        }
+
+        let Some(tab) = self.tab_mut() else { return };
+        if let Some(z) = w.zoom_by {
+            tab.fit_width = false;
+            tab.set_zoom(tab.zoom * z, viewport.y);
+        }
+        if w.fit {
+            tab.fit_width = true;
+        }
+        if w.scroll_by != 0.0 {
+            tab.pending_scroll = Some(vec2(tab.scroll.x, (tab.scroll.y + w.scroll_by).max(0.0)));
+        }
+        if let Some(go) = w.go {
+            let n = tab.page_count().unwrap_or(0);
+            let target = match go {
+                GoPage::Next => (tab.current_page + 1).min(n.saturating_sub(1)),
+                GoPage::Prev => tab.current_page.saturating_sub(1),
+                GoPage::First => 0,
+                GoPage::Last => n.saturating_sub(1),
+            };
+            tab.jump_to(target, None);
         }
     }
 
@@ -384,20 +399,22 @@ impl Viewer {
             // Right-side actions first so the breadcrumb can take what's left.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
+                if icon_toggle(ui, Icon::SidebarRight, "Toggle tabs  ⌘⇧B", false).clicked() {
+                    self.tabs_open = !self.tabs_open;
+                }
                 let dark = p.dark;
                 if icon_button(ui, Icon::Theme, if dark { "Light theme" } else { "Dark theme" }).clicked() {
                     ctx.set_theme(if dark { Theme::Light } else { Theme::Dark });
                 }
-                let has_doc = self.doc.is_some();
+                let has_doc = self.tab().is_some_and(|t| t.doc().is_some());
                 if ui.add_enabled_ui(has_doc, |ui| icon_button(ui, Icon::Split, "Split…")).inner.clicked() {
                     self.split.open = true;
                 }
                 if icon_button(ui, Icon::Merge, "Merge…").clicked() {
                     self.merge.open = true;
-                    if self.merge.files.is_empty()
-                        && let Some(d) = &self.doc
-                    {
-                        self.merge.files.push(d.path.clone());
+                    if self.merge.files.is_empty() {
+                        // Start from the open tabs, in tab order.
+                        self.merge.files = self.tabs.iter().filter(|t| t.doc().is_some()).map(|t| t.path.clone()).collect();
                     }
                 }
                 if icon_button(ui, Icon::Open, "Open…  ⌘O").clicked() {
@@ -411,7 +428,7 @@ impl Viewer {
 
     fn breadcrumb(&self, ui: &mut egui::Ui, p: &Palette) {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let Some(doc) = &self.doc else {
+        let Some(tab) = self.tab() else {
             ui.label(RichText::new("Bookmark").font(theme::medium(12.5)).color(p.muted));
             return;
         };
@@ -419,10 +436,9 @@ impl Viewer {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), Icon::ChevronRight, r, p.faint);
         };
-        ui.add(egui::Label::new(RichText::new(doc.file_name()).font(theme::medium(12.5)).color(p.text)).truncate().selectable(false));
-        if let Some(a) = self.active_outline() {
-            let chapter = doc.ancestors(a).last();
-            if let Some(c) = chapter {
+        ui.add(egui::Label::new(RichText::new(tab.name()).font(theme::medium(12.5)).color(p.text)).truncate().selectable(false));
+        if let (Some(doc), Some(a)) = (tab.doc(), tab.active_outline()) {
+            if let Some(c) = doc.ancestors(a).last() {
                 sep(ui);
                 ui.add(egui::Label::new(RichText::new(&doc.outline[c].title).color(p.muted)).truncate().selectable(false));
             }
@@ -434,102 +450,24 @@ impl Viewer {
     // ----------------------------------------------------------------- sidebar
 
     fn sidebar_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let mut tab = self.side_tab;
-        widgets::segmented(ui, &mut tab, &[(SideTab::Contents, "Contents"), (SideTab::Info, "Info")]);
-        self.side_tab = tab;
+        let mut side = self.side_tab;
+        widgets::segmented(ui, &mut side, &[(SideTab::Contents, "Contents"), (SideTab::Info, "Info")]);
+        self.side_tab = side;
         ui.add_space(6.0);
 
-        let Some(doc) = &self.doc else {
+        let tex_bytes: usize = self.textures.values().map(|t| t.bytes).sum();
+        let (cached, open_tabs) = (self.textures.len(), self.tabs.len());
+        let Some(tab) = self.tab_mut() else {
             ui.add_space(12.0);
             ui.label(RichText::new("No document").color(p.faint));
             return;
         };
-
-        match tab {
-            SideTab::Contents => self.contents_ui(ui, p),
-            SideTab::Info => {
-                let doc_tex: usize = self.textures.values().map(|t| t.bytes).sum();
-                info_ui(ui, p, doc, self.textures.len(), doc_tex);
-            }
-        }
-    }
-
-    fn contents_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let Some(doc) = &self.doc else { return };
-        if doc.outline.is_empty() {
-            ui.add_space(12.0);
-            ui.label(RichText::new("This document has no outline.").color(p.faint));
+        if tab.doc().is_none() {
             return;
         }
-
-        widgets::search_field(ui, &mut self.filter, "Filter contents");
-        ui.add_space(4.0);
-
-        let active = self.active_outline();
-        let filter = self.filter.trim().to_lowercase();
-
-        // Reveal the section being read when it changes.
-        if active != self.last_active {
-            self.last_active = active;
-            if let Some(a) = active {
-                self.expanded.extend(doc.ancestors(a));
-            }
-            self.tree_scroll_to = Some(-1.0); // resolved below once the visible list is known
-        }
-
-        let visible: Vec<usize> = if filter.is_empty() {
-            (0..doc.outline.len())
-                .filter(|&i| doc.ancestors(i).all(|a| self.expanded.contains(&a)))
-                .collect()
-        } else {
-            (0..doc.outline.len()).filter(|&i| doc.outline[i].title.to_lowercase().contains(&filter)).collect()
-        };
-
-        let mut area = egui::ScrollArea::vertical().auto_shrink(false).id_salt("tree");
-        if self.tree_scroll_to.take().is_some()
-            && filter.is_empty()
-            && let Some(row) = active.and_then(|a| visible.iter().position(|&i| i == a))
-        {
-            let row_h = TREE_ROW_H + ui.spacing().item_spacing.y;
-            let target = row as f32 * row_h - ui.available_height() * 0.35;
-            area = area.vertical_scroll_offset(target.max(0.0));
-        }
-
-        let mut jump = None;
-        let mut toggle = None;
-        let row_h = TREE_ROW_H;
-        area.show_rows(ui, row_h, visible.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for &i in &visible[range] {
-                let item = &doc.outline[i];
-                let (row, chevron) = TreeRow {
-                    title: &item.title,
-                    depth: if filter.is_empty() { item.depth } else { 0 },
-                    page: item.page,
-                    has_children: filter.is_empty() && doc.has_children[i],
-                    expanded: self.expanded.contains(&i),
-                    active: active == Some(i),
-                }
-                .show(ui);
-                if chevron.is_some_and(|c| c.clicked()) {
-                    toggle = Some(i);
-                } else if row.clicked() {
-                    if let Some(pg) = item.page {
-                        jump = Some((pg, item.top));
-                    }
-                    if doc.has_children[i] && !self.expanded.contains(&i) {
-                        toggle = Some(i);
-                    }
-                }
-            }
-        });
-        if let Some(i) = toggle
-            && !self.expanded.remove(&i)
-        {
-            self.expanded.insert(i);
-        }
-        if let Some((pg, top)) = jump {
-            self.jump_to(pg, top);
+        match side {
+            SideTab::Contents => contents_ui(ui, p, tab),
+            SideTab::Info => info_ui(ui, p, tab, cached, tex_bytes, open_tabs),
         }
     }
 
@@ -537,12 +475,28 @@ impl Viewer {
 
     fn canvas_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let canvas = ui.max_rect();
-        if self.doc.is_none() {
+        let Some(tab) = self.tab() else {
             self.empty_state(ui, p);
             return;
+        };
+        match &tab.state {
+            DocState::Loading => {
+                let c = canvas.center() - vec2(0.0, 20.0);
+                let t = ui.input(|i| i.time);
+                icons::spinner(ui.painter(), c - vec2(0.0, 22.0), 9.0, t, p.muted);
+                ui.painter().text(c + vec2(0.0, 8.0), Align2::CENTER_CENTER, format!("Opening {}…", tab.name()), theme::mono(12.0), p.muted);
+                ui.ctx().request_repaint(); // animate the spinner while loading
+            }
+            DocState::Failed(e) => {
+                let c = canvas.center() - vec2(0.0, 20.0);
+                ui.painter().text(c, Align2::CENTER_CENTER, format!("Couldn't open {}", tab.name()), theme::medium(13.5), p.text);
+                ui.painter().text(c + vec2(0.0, 24.0), Align2::CENTER_CENTER, e, theme::mono(11.5), p.danger);
+            }
+            DocState::Ready(_) => {
+                self.pages_ui(ui, p);
+                self.page_pill(ui, p, canvas);
+            }
         }
-        self.pages_ui(ui, p);
-        self.page_pill(ui, p, canvas);
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -550,7 +504,7 @@ impl Viewer {
         let c = r.center() - vec2(0.0, 30.0);
         icons::paint(ui.painter(), Icon::Document, icons::square(c - vec2(0.0, 44.0), 44.0), p.faint);
         ui.painter().text(c + vec2(0.0, 6.0), Align2::CENTER_CENTER, "No document open", theme::medium(14.0), p.text);
-        ui.painter().text(c + vec2(0.0, 28.0), Align2::CENTER_CENTER, "⌘O to open, or drop a PDF anywhere", theme::mono(12.0), p.muted);
+        ui.painter().text(c + vec2(0.0, 28.0), Align2::CENTER_CENTER, "⌘O to open, or drop PDFs anywhere", theme::mono(12.0), p.muted);
         let btn = Rect::from_center_size(c + vec2(0.0, 70.0), vec2(120.0, 30.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(btn).layout(Layout::top_down(Align::Center)), |ui| {
             if widgets::button(ui, "Open file", true).clicked() {
@@ -562,28 +516,37 @@ impl Viewer {
     fn pages_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ppp = ui.ctx().pixels_per_point();
         let avail = ui.available_size();
-        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(i) = self.active_idx() else { return };
+        let Viewer { tabs, textures, textures_for, worker, idle, .. } = self;
+        let tab = &mut tabs[i];
+        if *textures_for != Some(tab.id) {
+            // Switched tabs: free the previous tab's pages.
+            textures.clear();
+            *textures_for = Some(tab.id);
+        }
+        let DocState::Ready(doc) = &mut tab.state else { return };
 
-        if self.fit_width {
+        if tab.fit_width {
             let z = ((avail.x - 2.0 * SIDE_MARGIN) / doc.max_page_width()).clamp(MIN_ZOOM, MAX_FIT_ZOOM);
-            if (z - self.zoom).abs() > 1e-3 {
-                let ratio = z / self.zoom;
-                self.pending_scroll.get_or_insert(vec2(0.0, self.scroll.y * ratio));
-                self.zoom = z;
+            if (z - tab.zoom).abs() > 1e-3 {
+                let ratio = z / tab.zoom;
+                tab.pending_scroll.get_or_insert(vec2(0.0, tab.scroll.y * ratio));
+                tab.zoom = z;
             }
         }
-        if doc.layout_zoom != self.zoom {
-            doc.relayout(self.zoom);
+        let zoom = tab.zoom;
+        if doc.layout_zoom != zoom {
+            doc.relayout(zoom);
         }
 
-        let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt("pages");
-        if let Some(s) = self.pending_scroll.take() {
+        // Per-tab scroll state: egui remembers each tab's offset under its own id.
+        let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab.id));
+        if let Some(s) = tab.pending_scroll.take() {
             area = area.scroll_offset(s);
         }
 
-        let zoom = self.zoom;
-        let textures = &self.textures;
         let shadow = Shadow { offset: [0, 2], blur: 14, spread: 0, color: p.shadow };
+        let tex_ref = &*textures;
         let out = area.show_viewport(ui, |ui, vp| {
             let content = vec2(doc.content.x.max(vp.width()), doc.content.y);
             ui.set_min_size(content);
@@ -598,7 +561,7 @@ impl Viewer {
                 let rect = Rect::from_min_size(origin + vec2((content.x - size.x) / 2.0, doc.tops[i]), size).round_to_pixels(ppp);
                 painter.add(shadow.as_shape(rect, RADIUS_PAGE));
                 let paper = RectShape::filled(rect, RADIUS_PAGE, p.page_tint);
-                match textures.get(&i) {
+                match tex_ref.get(&i) {
                     // A stale-resolution texture is stretched until the sharp one arrives.
                     Some(t) => painter.add(paper.with_texture(t.tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))),
                     None => painter.add(paper),
@@ -608,8 +571,8 @@ impl Viewer {
         });
 
         let (first, last, vp) = out.inner;
-        self.scroll = out.state.clamped_offset();
-        self.current_page = doc.page_at(vp.min.y + vp.height() * 0.3);
+        tab.scroll = out.state.clamped_offset();
+        tab.current_page = doc.page_at(vp.min.y + vp.height() * 0.3);
 
         // Decide what to render: nearest-to-centre first, then prefetch.
         let n = doc.sizes.len();
@@ -626,6 +589,7 @@ impl Viewer {
         }
         let jobs: Vec<Job> = order
             .iter()
+            .filter(|pg| !tab.failed_pages.contains(pg))
             .filter_map(|&pg| {
                 let s = doc.sizes[pg];
                 let mut scale = zoom * ppp;
@@ -634,24 +598,25 @@ impl Viewer {
                     scale *= MAX_TEX_SIDE / side;
                 }
                 let scale = (scale * 100.0).round() / 100.0;
-                match self.textures.get(&pg) {
+                match textures.get(&pg) {
                     Some(t) if (t.scale - scale).abs() < 0.01 => None,
-                    _ => Some(Job { doc_gen: doc.doc_gen, page: pg, scale }),
+                    _ => Some(Job { doc: tab.id, page: pg, scale }),
                 }
             })
             .collect();
-        self.idle = jobs.is_empty();
-        self.worker.want(jobs);
+        *idle = jobs.is_empty();
+        worker.want(jobs);
 
         // Evict textures that are no longer near the viewport.
         let keep_lo = first.saturating_sub(PREFETCH + 1);
         let keep_hi = last + PREFETCH + 1;
-        self.textures.retain(|&pg, _| pg >= keep_lo && pg <= keep_hi);
+        textures.retain(|&pg, _| pg >= keep_lo && pg <= keep_hi);
     }
 
     /// Floating page / zoom controls, bottom-centre of the canvas.
     fn page_pill(&mut self, ui: &mut egui::Ui, p: &Palette, canvas: Rect) {
-        let Some(n) = self.doc.as_ref().map(|d| d.sizes.len()) else { return };
+        let Some(tab) = self.tab_mut() else { return };
+        let Some(n) = tab.page_count() else { return };
         let viewport_h = canvas.height();
         egui::Area::new(Id::unique("page-pill"))
             .order(Order::Middle) // below modal dialogs, above the pages
@@ -662,11 +627,12 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if icon_button(ui, Icon::ChevronLeft, "Previous page  ←").clicked() {
-                            self.jump_to(self.current_page.saturating_sub(1), None);
+                            tab.jump_to(tab.current_page.saturating_sub(1), None);
                         }
                         let digits = n.to_string().len().max(2) as f32;
                         let field = ui.add(
-                            TextEdit::singleline(&mut self.page_input)
+                            TextEdit::singleline(&mut tab.page_input)
+                                .id_salt(("page-input", tab.id))
                                 .font(theme::medium(12.5))
                                 .text_color(p.text)
                                 .frame(Frame::NONE)
@@ -675,32 +641,32 @@ impl Viewer {
                         );
                         if field.lost_focus()
                             && ui.input(|i| i.key_pressed(Key::Enter))
-                            && let Ok(pg) = self.page_input.trim().parse::<usize>()
+                            && let Ok(pg) = tab.page_input.trim().parse::<usize>()
                         {
-                            self.jump_to(pg.saturating_sub(1), None);
+                            tab.jump_to(pg.saturating_sub(1), None);
                         }
                         if !field.has_focus() {
-                            self.page_input = (self.current_page + 1).to_string();
+                            tab.page_input = (tab.current_page + 1).to_string();
                         }
                         ui.label(RichText::new(format!(" / {n}")).color(p.muted));
                         if icon_button(ui, Icon::ChevronRight, "Next page  →").clicked() {
-                            self.jump_to(self.current_page + 1, None);
+                            tab.jump_to(tab.current_page + 1, None);
                         }
                         widgets::vsep(ui);
                         if icon_button(ui, Icon::Minus, "Zoom out  ⌘−").clicked() {
-                            self.fit_width = false;
-                            self.set_zoom(self.zoom / 1.25, viewport_h);
+                            tab.fit_width = false;
+                            tab.set_zoom(tab.zoom / 1.25, viewport_h);
                         }
                         ui.add_sized(
                             vec2(44.0, 24.0),
-                            egui::Label::new(RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(p.text)).selectable(false),
+                            egui::Label::new(RichText::new(format!("{:.0}%", tab.zoom * 100.0)).color(p.text)).selectable(false),
                         );
                         if icon_button(ui, Icon::Plus, "Zoom in  ⌘+").clicked() {
-                            self.fit_width = false;
-                            self.set_zoom(self.zoom * 1.25, viewport_h);
+                            tab.fit_width = false;
+                            tab.set_zoom(tab.zoom * 1.25, viewport_h);
                         }
-                        if icon_toggle(ui, Icon::FitWidth, "Fit width  ⌘0", self.fit_width).clicked() {
-                            self.fit_width = !self.fit_width;
+                        if icon_toggle(ui, Icon::FitWidth, "Fit width  ⌘0", tab.fit_width).clicked() {
+                            tab.fit_width = !tab.fit_width;
                         }
                     });
                 });
@@ -731,11 +697,100 @@ impl Viewer {
             });
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
+
+    fn tab_strip_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        match tabs::strip(ui, p, &self.tabs, self.active) {
+            Some(TabAction::Activate(id)) => self.active = Some(id),
+            Some(TabAction::Close(id)) => self.close_tab(id),
+            Some(TabAction::Move { from, to }) => {
+                let t = self.tabs.remove(from);
+                self.tabs.insert(to, t);
+            }
+            Some(TabAction::Open) => self.open_dialog(),
+            None => {}
+        }
+    }
 }
 
-fn info_ui(ui: &mut egui::Ui, p: &Palette, doc: &OpenDoc, cached: usize, tex_bytes: usize) {
+fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab) {
+    let active = tab.active_outline();
+    let Some(doc) = tab.doc() else { return };
+    if doc.outline.is_empty() {
+        ui.add_space(12.0);
+        ui.label(RichText::new("This document has no outline.").color(p.faint));
+        return;
+    }
+
+    // Reveal the section being read when it changes.
+    if active != tab.last_active {
+        let ancestors: Vec<usize> = active.map(|a| doc.ancestors(a).collect()).unwrap_or_default();
+        tab.last_active = active;
+        tab.expanded.extend(ancestors);
+        tab.tree_scroll_to = true;
+    }
+
+    widgets::search_field(ui, &mut tab.filter, "Filter contents");
+    ui.add_space(4.0);
+
+    let scroll_to_active = std::mem::take(&mut tab.tree_scroll_to);
+    let Some(doc) = tab.doc() else { return };
+    let filter = tab.filter.trim().to_lowercase();
+    let visible: Vec<usize> = if filter.is_empty() {
+        (0..doc.outline.len()).filter(|&i| doc.ancestors(i).all(|a| tab.expanded.contains(&a))).collect()
+    } else {
+        (0..doc.outline.len()).filter(|&i| doc.outline[i].title.to_lowercase().contains(&filter)).collect()
+    };
+
+    let mut area = egui::ScrollArea::vertical().auto_shrink(false).id_salt(("tree", tab.id));
+    if scroll_to_active
+        && filter.is_empty()
+        && let Some(row) = active.and_then(|a| visible.iter().position(|&i| i == a))
+    {
+        let target = row as f32 * TREE_ROW_H - ui.available_height() * 0.35;
+        area = area.vertical_scroll_offset(target.max(0.0));
+    }
+
+    let mut jump = None;
+    let mut toggle = None;
+    area.show_rows(ui, TREE_ROW_H, visible.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for &i in &visible[range] {
+            let item = &doc.outline[i];
+            let (row, chevron) = TreeRow {
+                title: &item.title,
+                depth: if filter.is_empty() { item.depth } else { 0 },
+                page: item.page,
+                has_children: filter.is_empty() && doc.has_children[i],
+                expanded: tab.expanded.contains(&i),
+                active: active == Some(i),
+            }
+            .show(ui);
+            if chevron.is_some_and(|c| c.clicked()) {
+                toggle = Some(i);
+            } else if row.clicked() {
+                if let Some(pg) = item.page {
+                    jump = Some((pg, item.top));
+                }
+                if doc.has_children[i] && !tab.expanded.contains(&i) {
+                    toggle = Some(i);
+                }
+            }
+        }
+    });
+    if let Some(i) = toggle
+        && !tab.expanded.remove(&i)
+    {
+        tab.expanded.insert(i);
+    }
+    if let Some((pg, top)) = jump {
+        tab.jump_to(pg, top);
+    }
+}
+
+fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: usize, open_tabs: usize) {
+    let Some(doc) = tab.doc() else { return };
     let m = &doc.meta;
-    let file_size = std::fs::metadata(&doc.path).map(|m| m.len()).unwrap_or(0);
+    let file_size = std::fs::metadata(&tab.path).map(|m| m.len()).unwrap_or(0);
     let size = doc.sizes.first().map(|s| {
         format!("{:.0} × {:.0} pt  ·  {:.0} × {:.0} mm", s.width, s.height, s.width / 72.0 * 25.4, s.height / 72.0 * 25.4)
     });
@@ -764,7 +819,7 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, doc: &OpenDoc, cached: usize, tex_byt
         field(ui, "Keywords", &m.keywords);
 
         section(ui, "File");
-        field(ui, "Name", &doc.file_name());
+        field(ui, "Name", &tab.name());
         field(ui, "Size", &format!("{:.1} MB", file_size as f64 / 1e6));
         field(ui, "Pages", &m.page_count.to_string());
         field(ui, "Page size", size.as_deref().unwrap_or(""));
@@ -780,6 +835,7 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, doc: &OpenDoc, cached: usize, tex_byt
 
         section(ui, "Memory");
         field(ui, "Rendered pages held", &format!("{cached}  ·  {:.1} MB", tex_bytes as f64 / 1e6));
+        field(ui, "Open tabs", &format!("{open_tabs}  (only the active one holds pages)"));
         ui.add_space(12.0);
     });
 }
@@ -819,6 +875,16 @@ impl eframe::App for Viewer {
                 .show(ui, |ui| self.sidebar_ui(ui, &p));
         }
 
+        if self.tabs_open {
+            egui::Panel::right("tabs")
+                .resizable(true)
+                .default_size(224.0)
+                .size_range(170.0..=380.0)
+                .show_separator_line(false)
+                .frame(pane(p.pane).inner_margin(Margin::same(8)).outer_margin(Margin { left: 0, right: GUTTER, top: 0, bottom: GUTTER }))
+                .show(ui, |ui| self.tab_strip_ui(ui, &p));
+        }
+
         let mut canvas = Rect::NOTHING;
         egui::CentralPanel::no_frame()
             .frame(pane(p.canvas).outer_margin(Margin { left: GUTTER, right: GUTTER, top: 0, bottom: GUTTER }))
@@ -831,35 +897,50 @@ impl eframe::App for Viewer {
 
         self.toasts_ui(&ctx, &p, canvas);
 
-        let doc_info = self.doc.as_ref().map(|d| (&d.path, d.sizes.len()));
-        self.split.show(&ctx, &self.status_tx, doc_info);
+        let doc_info = self.tab().and_then(|t| t.page_count().map(|n| (t.path.clone(), n)));
+        self.split.show(&ctx, &self.status_tx, doc_info.as_ref().map(|(p, n)| (p, *n)));
         self.merge.show(&ctx, &self.status_tx);
 
-        if let Some(mut shot) = self.shot.take() {
-            let ready = self.doc.as_ref().is_some_and(|d| d.layout_zoom == self.zoom);
-            if ready && let Some(pg) = shot.page.take() {
-                self.jump_to(pg.saturating_sub(1), None);
-            } else if shot.page.is_none() {
-                if ready && let Some(d) = shot.dialog.take() {
-                    match d.as_str() {
-                        "merge" => {
-                            self.merge.open = true;
-                            if let Some(doc) = &self.doc {
-                                self.merge.files = vec![doc.path.clone(), "/Users/me/Documents/Appendix A.pdf".into(), "/Users/me/Documents/Release notes.pdf".into()];
-                            }
-                        }
-                        "split" => {
-                            self.split.open = true;
-                            self.split.ranges = "1-18; 19-120; 121-end".into();
-                        }
-                        _ => {}
-                    }
-                }
-                let expecting_doc = std::env::args_os().nth(1).is_some();
-                shot.tick(&ctx, self.idle && (self.doc.is_some() || !expecting_doc));
-            }
-            self.shot = Some(shot);
+        if let Some(shot) = self.shot.take() {
+            self.shot = Some(self.drive_shot(&ctx, shot));
         }
+    }
+}
+
+impl Viewer {
+    /// Steps the dev screenshot harness (see devshot.rs).
+    fn drive_shot(&mut self, ctx: &egui::Context, mut shot: DevShot) -> DevShot {
+        let loading = self.tabs.iter().any(|t| matches!(t.state, DocState::Loading));
+        let ready = self.tab().is_some_and(|t| t.doc().is_some_and(|d| d.layout_zoom == t.zoom));
+        if let Some(n) = shot.active.take() {
+            if let Some(t) = self.tabs.get(n.saturating_sub(1)) {
+                self.active = Some(t.id);
+            }
+            return shot;
+        }
+        if ready && let Some(pg) = shot.page.take() {
+            if let Some(t) = self.tab_mut() {
+                t.jump_to(pg.saturating_sub(1), None);
+            }
+            return shot;
+        }
+        if ready && let Some(d) = shot.dialog.take() {
+            match d.as_str() {
+                "merge" => {
+                    self.merge.open = true;
+                    self.merge.files = self.tabs.iter().map(|t| t.path.clone()).collect();
+                }
+                "split" => {
+                    self.split.open = true;
+                    self.split.ranges = "1-18; 19-120; 121-end".into();
+                }
+                _ => {}
+            }
+        }
+        if shot.page.is_none() {
+            shot.tick(ctx, self.idle && !loading);
+        }
+        shot
     }
 }
 

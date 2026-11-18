@@ -1,0 +1,310 @@
+//! Tabs: one per open document, each with its own view state, plus the
+//! vertical tab strip drawn in the right-hand pane.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use bookmark_core::{Metadata, OutlineItem, PageSize};
+use eframe::egui::{self, Align2, Color32, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
+
+use crate::icons::{self, Icon};
+use crate::theme::{self, Palette};
+use crate::widgets::icon_button;
+use crate::worker::DocId;
+
+pub const GAP: f32 = 16.0;
+pub const MARGIN: f32 = 28.0;
+pub const MIN_ZOOM: f32 = 0.1;
+pub const MAX_ZOOM: f32 = 8.0;
+
+/// A loaded document's static data plus its page layout.
+pub struct OpenDoc {
+    pub sizes: Vec<PageSize>,
+    pub outline: Vec<OutlineItem>,
+    /// Parent index of each outline item, and whether it has children.
+    pub parent: Vec<Option<usize>>,
+    pub has_children: Vec<bool>,
+    pub meta: Metadata,
+    /// Top of each page in content coordinates at `layout_zoom`.
+    pub tops: Vec<f32>,
+    pub content: Vec2,
+    pub layout_zoom: f32,
+}
+
+impl OpenDoc {
+    pub fn new(sizes: Vec<PageSize>, outline: Vec<OutlineItem>, meta: Metadata) -> Self {
+        let mut parent = vec![None; outline.len()];
+        let mut has_children = vec![false; outline.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for (i, item) in outline.iter().enumerate() {
+            while stack.last().is_some_and(|&s| outline[s].depth >= item.depth) {
+                stack.pop();
+            }
+            if let Some(&p) = stack.last() {
+                parent[i] = Some(p);
+                has_children[p] = true;
+            }
+            stack.push(i);
+        }
+        Self { sizes, outline, parent, has_children, meta, tops: Vec::new(), content: Vec2::ZERO, layout_zoom: 0.0 }
+    }
+
+    pub fn relayout(&mut self, zoom: f32) {
+        self.tops.clear();
+        let mut y = MARGIN;
+        let mut w: f32 = 0.0;
+        for s in &self.sizes {
+            self.tops.push(y);
+            y += s.height * zoom + GAP;
+            w = w.max(s.width * zoom);
+        }
+        self.content = vec2(w + 2.0 * MARGIN, y - GAP + MARGIN + 56.0); // room for the floating pill
+        self.layout_zoom = zoom;
+    }
+
+    pub fn max_page_width(&self) -> f32 {
+        self.sizes.iter().map(|s| s.width).fold(0.0, f32::max)
+    }
+
+    /// Index of the page under content-space y.
+    pub fn page_at(&self, y: f32) -> usize {
+        self.tops.partition_point(|&t| t <= y).saturating_sub(1)
+    }
+
+    pub fn ancestors(&self, mut i: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::from_fn(move || {
+            let p = self.parent[i]?;
+            i = p;
+            Some(p)
+        })
+    }
+}
+
+#[allow(clippy::large_enum_variant)] // one per tab; boxing buys nothing
+pub enum DocState {
+    Loading,
+    Ready(OpenDoc),
+    Failed(String),
+}
+
+/// Everything that belongs to one open document.
+pub struct Tab {
+    pub id: DocId,
+    pub path: PathBuf,
+    pub state: DocState,
+
+    pub zoom: f32,
+    pub fit_width: bool,
+    pub scroll: Vec2,
+    pub pending_scroll: Option<Vec2>,
+    pub current_page: usize,
+    pub page_input: String,
+    /// Pages MuPDF failed to render; not retried, so one bad page can't loop.
+    pub failed_pages: HashSet<usize>,
+
+    pub filter: String,
+    pub expanded: HashSet<usize>,
+    pub last_active: Option<usize>,
+    pub tree_scroll_to: bool,
+}
+
+impl Tab {
+    pub fn new(id: DocId, path: PathBuf) -> Self {
+        Self {
+            id,
+            path,
+            state: DocState::Loading,
+            zoom: 1.0,
+            fit_width: true,
+            scroll: Vec2::ZERO,
+            pending_scroll: None,
+            current_page: 0,
+            page_input: String::new(),
+            failed_pages: HashSet::new(),
+            filter: String::new(),
+            expanded: HashSet::new(),
+            last_active: None,
+            tree_scroll_to: false,
+        }
+    }
+
+    pub fn doc(&self) -> Option<&OpenDoc> {
+        match &self.state {
+            DocState::Ready(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        file_name(&self.path)
+    }
+
+    pub fn page_count(&self) -> Option<usize> {
+        self.doc().map(|d| d.sizes.len())
+    }
+
+    pub fn jump_to(&mut self, page: usize, top_pt: Option<f32>) {
+        let zoom = self.zoom;
+        let Some(doc) = self.doc() else { return };
+        if doc.layout_zoom != zoom || doc.tops.is_empty() {
+            return; // layout not ready yet
+        }
+        let page = page.min(doc.sizes.len().saturating_sub(1));
+        let y = doc.tops[page] + top_pt.unwrap_or(0.0) * zoom - MARGIN + 8.0;
+        self.pending_scroll = Some(vec2(self.scroll.x, y.max(0.0)));
+    }
+
+    pub fn set_zoom(&mut self, z: f32, viewport_h: f32) {
+        let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (z - self.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        // Keep the point at the viewport centre fixed while zooming.
+        let ratio = z / self.zoom;
+        let centre = self.scroll.y + viewport_h / 2.0;
+        self.pending_scroll = Some(vec2(self.scroll.x * ratio, (centre * ratio - viewport_h / 2.0).max(0.0)));
+        self.zoom = z;
+    }
+
+    /// The outline entry for the section being read.
+    pub fn active_outline(&self) -> Option<usize> {
+        let doc = self.doc()?;
+        doc.outline.iter().rposition(|o| o.page.is_some_and(|p| p <= self.current_page))
+    }
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ the strip
+
+pub enum TabAction {
+    Activate(DocId),
+    Close(DocId),
+    /// Live reorder while dragging: move tab `from` to index `to`.
+    Move { from: usize, to: usize },
+    Open,
+}
+
+pub const TAB_H: f32 = 44.0;
+
+pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> Option<TabAction> {
+    let mut action = None;
+
+    // Header, aligned with the sidebar's segmented control.
+    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    ui.painter().text(head.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, "OPEN", theme::medium(10.5), p.faint);
+    if !tabs.is_empty() {
+        let w = ui.painter().layout_no_wrap("OPEN".into(), theme::medium(10.5), p.faint).size().x;
+        ui.painter().text(head.left_center() + vec2(14.0 + w, 0.0), Align2::LEFT_CENTER, tabs.len().to_string(), theme::mono(10.5), p.faint);
+    }
+    let plus = Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), vec2(26.0, 26.0));
+    if ui.scope_builder(egui::UiBuilder::new().max_rect(plus), |ui| icon_button(ui, Icon::Plus, "Open…  ⌘O")).inner.clicked() {
+        action = Some(TabAction::Open);
+    }
+    ui.add_space(6.0);
+
+    if tabs.is_empty() {
+        ui.add_space(10.0);
+        ui.label(RichText::new("  No open files").color(p.faint));
+        return action;
+    }
+
+    let pointer = ui.ctx().pointer_interact_pos();
+    let mut rows: Vec<Rect> = Vec::with_capacity(tabs.len());
+    let mut dragging: Option<usize> = None;
+
+    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("tab-strip").show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, tab) in tabs.iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_H), Sense::hover());
+            rows.push(rect);
+            let id = Id::unique(("tab", tab.id));
+            let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+            let is_active = active == Some(tab.id);
+            if resp.dragged() {
+                dragging = Some(i);
+            }
+
+            // Close button: visible on hover and on the active tab.
+            let close_rect = Rect::from_center_size(pos2(rect.max.x - 18.0, rect.center().y), vec2(22.0, 22.0));
+            let close = ui.interact(close_rect, id.with("close"), Sense::click()).on_hover_text("Close  ⌘W");
+            let show_close = resp.hovered() || close.hovered() || is_active;
+
+            if close.clicked() || resp.middle_clicked() {
+                action = Some(TabAction::Close(tab.id));
+            } else if resp.clicked() || resp.drag_started() {
+                action = Some(TabAction::Activate(tab.id));
+            }
+
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let painter = ui.painter();
+            let bg = if is_active || resp.dragged() {
+                p.selected
+            } else if resp.hovered() || close.hovered() {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            painter.rect_filled(rect, 8, bg);
+            if is_active {
+                let bar = Rect::from_min_size(pos2(rect.min.x + 3.0, rect.min.y + 11.0), vec2(2.5, TAB_H - 22.0));
+                painter.rect_filled(bar, 2, p.accent);
+            }
+
+            let icon_rect = icons::square(pos2(rect.min.x + 20.0, rect.center().y), 16.0);
+            icons::paint(painter, Icon::Document, icon_rect, if is_active { p.text } else { p.muted });
+
+            let text_x = rect.min.x + 36.0;
+            let right = if show_close { close_rect.min.x - 4.0 } else { rect.max.x - 10.0 };
+            let clip = Rect::from_min_max(pos2(text_x, rect.min.y), pos2(right, rect.max.y));
+            let name_font = if is_active { theme::medium(12.0) } else { theme::mono(12.0) };
+            let name_color = if is_active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.85) };
+            let name_w = painter.with_clip_rect(clip).text(pos2(text_x, rect.center().y - 7.5), Align2::LEFT_CENTER, tab.name(), name_font, name_color).width();
+            if name_w > clip.width() {
+                let fade = Rect::from_min_max(pos2(right - 22.0, rect.min.y), pos2(right, rect.max.y));
+                crate::widgets::fade_right(ui, fade, if bg == Color32::TRANSPARENT { p.pane } else { bg });
+            }
+
+            let (sub, sub_color) = match &tab.state {
+                DocState::Loading => ("Opening…".to_owned(), p.faint),
+                DocState::Failed(_) => ("Couldn't open".to_owned(), p.danger),
+                DocState::Ready(d) => (format!("p. {} / {}", tab.current_page + 1, d.sizes.len()), p.faint),
+            };
+            painter.with_clip_rect(clip).text(pos2(text_x, rect.center().y + 8.5), Align2::LEFT_CENTER, sub, theme::mono(10.5), sub_color);
+
+            if show_close {
+                if close.hovered() {
+                    painter.rect_filled(close_rect, 6, p.selected);
+                }
+                let c = if close.hovered() { p.text } else { p.muted };
+                icons::paint(painter, Icon::Close, icons::square(close_rect.center(), 12.0), c);
+            }
+
+            let tip = match &tab.state {
+                DocState::Failed(e) => format!("{}\n\n{e}", tab.path.display()),
+                _ => tab.path.display().to_string(),
+            };
+            resp.on_hover_text_at_pointer(tip);
+        }
+    });
+
+    // Live reorder: when the dragged tab's pointer is over another row, move it there.
+    if let (Some(from), Some(ptr)) = (dragging, pointer)
+        && let Some(to) = rows.iter().position(|r| r.y_range().contains(ptr.y))
+        && to != from
+    {
+        action = Some(TabAction::Move { from, to });
+    }
+    if dragging.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        // Slight separation line under the strip while dragging, for orientation.
+        if let Some(last) = rows.last() {
+            ui.painter().hline(last.x_range(), last.max.y + 4.0, Stroke::new(1.0, p.border));
+        }
+    }
+    action
+}

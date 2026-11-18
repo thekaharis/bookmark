@@ -45,6 +45,7 @@ crates/
 - [x] Merge dialog (reorder list) and Split dialog (`1-3; 4; 5-end`, `each`), run off the UI thread
 - [x] `bm` CLI with `bench` for regression-testing speed and memory
 - [x] Open via ⌘O, drag-and-drop, or command-line argument
+- [x] Vertical tabs (right pane): one render thread and one MuPDF cache for all tabs; only the active tab holds page textures
 
 ### M2: Viewer polish and performance
 - **Tiled rendering at high zoom**: render only visible tiles. Today a page is capped at an 8192 px texture, which costs up to 256 MB at extreme zoom.

@@ -9,6 +9,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Sidebar,
+    SidebarRight,
     ChevronLeft,
     ChevronRight,
     ChevronDown,
@@ -37,6 +38,10 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Sidebar => {
             p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, egui_inside());
             line(&[at(6.0, 3.0), at(6.0, 13.0)]);
+        }
+        Icon::SidebarRight => {
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(14.0, 13.0)), 2.0 * u, stroke, egui_inside());
+            line(&[at(10.0, 3.0), at(10.0, 13.0)]);
         }
         Icon::ChevronLeft => {
             line(&[at(10.0, 4.0), at(6.0, 8.0), at(10.0, 12.0)]);
@@ -112,8 +117,7 @@ fn egui_inside() -> eframe::egui::StrokeKind {
     eframe::egui::StrokeKind::Middle
 }
 
-/// A small spinner arc, for "rendering…" states.
-#[allow(dead_code)]
+/// A small spinner arc, for "opening…" states.
 pub fn spinner(p: &Painter, centre: Pos2, r: f32, t: f64, color: Color32) {
     let start = (t * 4.0) as f32 % TAU;
     let pts: Vec<Pos2> = (0..=20).map(|i| centre + Vec2::angled(start + i as f32 / 20.0 * 4.0) * r).collect();

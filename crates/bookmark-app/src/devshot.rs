@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! BOOKMARK_SHOT=out.ppm BOOKMARK_THEME=light BOOKMARK_PAGE=20 \
-//! BOOKMARK_TAB=info BOOKMARK_DIALOG=merge bookmark file.pdf
+//! BOOKMARK_TAB=info BOOKMARK_DIALOG=merge BOOKMARK_ACTIVE=2 bookmark a.pdf b.pdf
 //! ```
 //! Used to review the UI without driving it by hand. Inert unless
 //! `BOOKMARK_SHOT` is set.
@@ -17,6 +17,8 @@ pub struct DevShot {
     path: PathBuf,
     pub theme: Option<Theme>,
     pub page: Option<usize>,
+    /// One-based index of the tab to activate.
+    pub active: Option<usize>,
     pub tab: Option<SideTab>,
     pub dialog: Option<String>,
     settled: u32,
@@ -31,6 +33,7 @@ impl DevShot {
             path,
             theme: var("BOOKMARK_THEME").map(|t| if t == "light" { Theme::Light } else { Theme::Dark }),
             page: var("BOOKMARK_PAGE").and_then(|p| p.parse().ok()),
+            active: var("BOOKMARK_ACTIVE").and_then(|p| p.parse().ok()),
             tab: var("BOOKMARK_TAB").map(|t| if t == "info" { SideTab::Info } else { SideTab::Contents }),
             dialog: var("BOOKMARK_DIALOG"),
             settled: 0,
