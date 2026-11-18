@@ -86,8 +86,12 @@ fn bundle(root: &Path) -> Result<()> {
     fs::write(contents.join("PkgInfo"), "APPL????")?;
     fs::write(contents.join("Info.plist"), info_plist(env!("CARGO_PKG_VERSION")))?;
 
-    // Ad-hoc signature so the modified bundle stays valid on Apple Silicon.
-    let status = Command::new("codesign").args(["--force", "--sign", "-"]).arg(&app).status()?;
+    // Ad-hoc by default, so the bundle stays valid on Apple Silicon. macOS ties
+    // folder permissions to the signature, and an ad-hoc one changes with every
+    // build, so set BOOKMARK_SIGN_IDENTITY (e.g. "Apple Development: …" or a
+    // self-signed code-signing certificate) to keep permissions across rebuilds.
+    let identity = std::env::var("BOOKMARK_SIGN_IDENTITY").unwrap_or_else(|_| "-".into());
+    let status = Command::new("codesign").args(["--force", "--sign", &identity]).arg(&app).status()?;
     ensure!(status.success(), "codesign failed");
 
     println!("built {}", app.display());
@@ -113,6 +117,11 @@ fn info_plist(version: &str) -> String {
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <!-- Shown by macOS when quick open first searches these places for PDFs. -->
+    <key>NSDocumentsFolderUsageDescription</key><string>Bookmark searches your Documents folder for PDFs to open.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Bookmark searches your Downloads folder for PDFs to open.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Bookmark searches your Desktop for PDFs to open.</string>
+    <key>NSFileProviderDomainUsageDescription</key><string>Bookmark searches your cloud drives for PDFs to open.</string>
 </dict>
 </plist>
 "#

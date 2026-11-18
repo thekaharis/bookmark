@@ -46,7 +46,8 @@ crates/
 - [x] `bm` CLI with `bench` for regression-testing speed and memory
 - [x] Open via ⌘O, drag-and-drop, or command-line argument
 - [x] WordStar keyboard control: Ctrl diamond, ^K/^Q/^O prefixes with hesitation menus, ^J help sheet, markers 0–9, back history, section/chapter jumps
-- [x] Recent files (^K F): filterable, keyboard-driven; last page and markers restored on reopen
+- [x] Recent files (^K F): keyboard-driven; last page and markers restored on reopen
+- [x] Quick open (^K O / ⌘O): fzy fuzzy matching over recent files and every PDF in the home folder (Spotlight), name matches first, highlighted
 - [x] Vertical tabs (right pane): one render thread and one MuPDF cache for all tabs; only the active tab holds page textures
 
 ### M2: Viewer polish and performance

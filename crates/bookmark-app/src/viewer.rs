@@ -29,7 +29,8 @@ use eframe::egui::{
 use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Keys};
-use crate::recent::{RecentAction, RecentDialog, RecentStore};
+use crate::finder::{Finder, FinderAction, Scope};
+use crate::recent::RecentStore;
 use crate::tabs::{self, DocState, OpenDoc, Tab, TabAction};
 use crate::theme::{self, GUTTER, Palette, RADIUS_PAGE, RADIUS_PANE, TITLEBAR_H, TRAFFIC_LIGHTS_W};
 use crate::tools::{MergeDialog, SplitDialog};
@@ -83,7 +84,7 @@ pub struct Viewer {
 
     keys: Keys,
     recent: RecentStore,
-    recent_dialog: RecentDialog,
+    finder: Finder,
     last_save: f64,
     help_open: bool,
     focus_page_input: bool,
@@ -122,7 +123,7 @@ impl Viewer {
             side_tab: SideTab::Contents,
             keys: Keys::default(),
             recent: RecentStore::load(),
-            recent_dialog: RecentDialog::default(),
+            finder: Finder::default(),
             last_save: 0.0,
             help_open: false,
             focus_page_input: false,
@@ -183,7 +184,8 @@ impl Viewer {
         }
     }
 
-    fn open_dialog(&mut self) {
+    /// The system file dialog (⌘O inside the finder).
+    fn browse(&mut self) {
         if let Some(paths) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
             self.open_paths(paths);
         }
@@ -222,7 +224,7 @@ impl Viewer {
 
     /// A modal dialog owns the keyboard and covers the page controls.
     fn dialog_open(&self) -> bool {
-        self.merge.open || self.split.open || self.recent_dialog.open || self.help_open
+        self.merge.open || self.split.open || self.finder.open || self.help_open
     }
 
     fn toast(&mut self, ctx: &egui::Context, text: String) {
@@ -324,8 +326,8 @@ impl Viewer {
         const LINE: f32 = 48.0;
         let h = self.canvas_h;
         match cmd {
-            Cmd::Open => self.open_dialog(),
-            Cmd::Recent => self.recent_dialog.show_dialog(&self.recent),
+            Cmd::Open => self.finder.show_scope(Scope::All, &self.recent, ctx),
+            Cmd::Recent => self.finder.show_scope(Scope::Recent, &self.recent, ctx),
             Cmd::SaveCopy => self.save_copy(ctx),
             Cmd::CloseTab => {
                 if let Some(id) = self.active {
@@ -516,7 +518,7 @@ impl Viewer {
         let btn = Rect::from_center_size(c + vec2(0.0, 70.0), vec2(120.0, 30.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(btn).layout(Layout::top_down(Align::Center)), |ui| {
             if widgets::button(ui, "Open file", true).clicked() {
-                self.open_dialog();
+                self.execute(ui.ctx(), Cmd::Open);
             }
         });
     }
@@ -710,7 +712,7 @@ impl Viewer {
                 let t = self.tabs.remove(from);
                 self.tabs.insert(to, t);
             }
-            Some(TabAction::Open) => self.open_dialog(),
+            Some(TabAction::Open) => self.execute(ui.ctx(), Cmd::Open),
             None => {}
         }
     }
@@ -924,20 +926,18 @@ impl eframe::App for Viewer {
         self.toasts_ui(&ctx, &p, canvas);
         self.keys.overlay(&ctx, &p, canvas.left_bottom() + vec2(14.0, -66.0)); // clear of the page pill
 
-        let open_now: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();
-        match self.recent_dialog.show(&ctx, &self.recent, &open_now) {
-            Some(RecentAction::Open(path)) => {
-                if path.exists() {
-                    self.open_paths(vec![path]);
-                } else {
-                    self.toast(&ctx, format!("Error: {} no longer exists", path.display()));
+        if self.finder.open {
+            let open_now: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();
+            match self.finder.show(&ctx, &self.recent, &open_now) {
+                Some(FinderAction::Open(path)) if path.exists() => self.open_paths(vec![path]),
+                Some(FinderAction::Open(path)) => self.toast(&ctx, format!("Error: {} no longer exists", path.display())),
+                Some(FinderAction::Remove(path)) => {
+                    self.recent.remove(&path);
+                    self.recent.save();
                 }
+                Some(FinderAction::Browse) => self.browse(),
+                None => {}
             }
-            Some(RecentAction::Remove(path)) => {
-                self.recent.remove(&path);
-                self.recent.save();
-            }
-            None => {}
         }
         if self.help_open {
             self.help_open = help_modal(&ctx, &p);
@@ -992,7 +992,11 @@ impl Viewer {
                     self.split.open = true;
                     self.split.ranges = "1-18; 19-120; 121-end".into();
                 }
-                "recent" => self.recent_dialog.show_dialog(&self.recent),
+                "recent" => self.finder.show_scope(Scope::Recent, &self.recent, ctx),
+                "find" => {
+                    self.finder.show_scope(Scope::All, &self.recent, ctx);
+                    self.finder.set_query(&std::env::var("BOOKMARK_QUERY").unwrap_or_default());
+                }
                 "help" => self.help_open = true,
                 _ => {}
             }

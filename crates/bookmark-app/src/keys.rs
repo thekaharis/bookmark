@@ -245,7 +245,7 @@ pub static BINDINGS: &[Binding] = &[
     Binding { prefix: Some(P::Q), mods: Mods::None, key: KeySpec::Digit, cmd: C::GotoMarker(0), label: "Go to marker 0–9", group: G::Quick, primary: true },
     alt(Mods::Cmd, Key::OpenBracket, C::Back, "Back to previous position", G::Quick),
     // --- ^K files & markers.
-    pk(P::K, Key::O, C::Open, "Open…", G::File),
+    pk(P::K, Key::O, C::Open, "Find & open a PDF…", G::File),
     pk(P::K, Key::F, C::Recent, "Recent files…", G::File),
     pk(P::K, Key::S, C::SaveCopy, "Save a copy…", G::File),
     pk(P::K, Key::D, C::CloseTab, "Close document", G::File),
@@ -253,7 +253,7 @@ pub static BINDINGS: &[Binding] = &[
     pk(P::K, Key::W, C::Split, "Split pages (write out)…", G::File),
     pk(P::K, Key::X, C::Quit, "Quit Bookmark", G::File),
     Binding { prefix: Some(P::K), mods: Mods::None, key: KeySpec::Digit, cmd: C::SetMarker(0), label: "Set marker 0–9 here", group: G::File, primary: true },
-    alt(Mods::Cmd, Key::O, C::Open, "Open…", G::File),
+    alt(Mods::Cmd, Key::O, C::Open, "Find & open a PDF…", G::File),
     alt(Mods::CmdShift, Key::O, C::Recent, "Recent files…", G::File),
     alt(Mods::Cmd, Key::S, C::SaveCopy, "Save a copy…", G::File),
     alt(Mods::Cmd, Key::W, C::CloseTab, "Close document", G::File),

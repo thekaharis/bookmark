@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod devshot;
+mod finder;
+mod fuzzy;
 mod icons;
 mod keys;
 mod recent;

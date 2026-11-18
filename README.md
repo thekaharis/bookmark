@@ -41,13 +41,15 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `^Q E` `^Q X` · `^Q S` `^Q D` | previous / next section · previous / next chapter |
 | `^Q I` · `^Q F` · `^Q P` | go to page · find in contents · back to previous position |
 | `^K 0–9` · `^Q 0–9` | set marker · jump to marker (saved per file) |
-| `^K O` `^K F` `^K S` `^K D` `^K X` | open · recent files · save a copy · close · quit |
+| `^K O` `^K F` `^K S` `^K D` `^K X` | find & open any PDF · recent files · save a copy · close · quit |
 | `^K R` · `^K W` | merge PDFs · split pages |
 | `^N` `^P` | next / previous tab |
 | `^O =` `^O −` `^O 1` `^O W` | zoom in / out / 100% / fit width |
 | `^O B` `^O T` `^O C` `^O I` `^O D` | sidebar · tabs · contents · info · dark/light |
 
 The usual macOS chords still work too (⌘O, ⌘W, ⌘⇧O, ⌘S, ⌘±, ⌘0, ⌘B, ⌘⇧B, ⌘[, ⌃Tab, ⌘1–9), as do arrows, Space, PgUp/PgDn, Home/End. Tabs can also be reordered by dragging and closed with a middle-click.
+
+**Finding files.** `^K O` (or ⌘O) opens a quick finder: type a few letters and fzy-style fuzzy matching ranks your PDFs, highlighting the matched letters (`qrep` finds **Q**uarterly **Rep**ort). Tab switches between *Recent* and *All PDFs* (every PDF in your home folder, found with Spotlight; other platforms scan Documents, Downloads and Desktop). Matches in the file name beat matches in folder names, and recent files win ties. ⌘O inside the finder falls back to the system file dialog. The first time you search *All PDFs*, macOS asks whether Bookmark may access Documents, Downloads, Desktop and your cloud drives; until you allow it, Spotlight leaves those files out, and the finder names the places it can't search (click to open the right System Settings pane). macOS ties these permissions to the app's signature: set `BOOKMARK_SIGN_IDENTITY` to a stable code-signing identity when running `cargo xtask bundle` so rebuilds don't ask again.
 
 Bookmark remembers recently opened files, the page you were on, and your markers in `~/Library/Application Support/Bookmark/recent.tsv` (set `BOOKMARK_DATA_DIR` to use another folder). Reopening a file picks up where you left off.
 
