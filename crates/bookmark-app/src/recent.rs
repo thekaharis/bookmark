@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 
-const MAX_ENTRIES: usize = 60;
-
 /// A position in a document: page index and offset from the page top, in points.
 pub type Pos = (usize, f32);
 pub type Markers = [Option<Pos>; 10];
@@ -28,11 +26,18 @@ pub struct Recent {
     pub markers: Markers,
 }
 
-#[derive(Default)]
 pub struct RecentStore {
     pub entries: Vec<Recent>,
     file: Option<PathBuf>,
     dirty: bool,
+    /// How many entries to keep (a setting).
+    pub limit: usize,
+}
+
+impl Default for RecentStore {
+    fn default() -> Self {
+        Self { entries: Vec::new(), file: None, dirty: false, limit: 60 }
+    }
 }
 
 pub fn data_dir() -> Option<PathBuf> {
@@ -57,7 +62,7 @@ impl RecentStore {
     pub fn load() -> Self {
         let file = data_dir().map(|d| d.join("recent.tsv"));
         let entries = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.lines().filter_map(parse).collect()).unwrap_or_default();
-        Self { entries, file, dirty: false }
+        Self { entries, file, dirty: false, limit: 60 }
     }
 
     pub fn get(&self, path: &Path) -> Option<&Recent> {
@@ -73,8 +78,22 @@ impl RecentStore {
         entry.opened = now();
         entry.pages = pages;
         self.entries.insert(0, entry);
-        self.entries.truncate(MAX_ENTRIES);
+        self.entries.truncate(self.limit);
         self.dirty = true;
+    }
+
+    /// Forget every recent file.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.dirty = true;
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+        if self.entries.len() > self.limit {
+            self.entries.truncate(self.limit);
+            self.dirty = true;
+        }
     }
 
     /// Remember the reading position and markers of an open document.
@@ -134,6 +153,37 @@ fn parse(line: &str) -> Option<Recent> {
         }
     }
     Some(Recent { path, opened, page, pages, markers })
+}
+
+/// The documents open when Bookmark quit, in tab order, and which one was
+/// active: `session.txt` in the data folder, one path per line, the active
+/// one marked with a leading `*`.
+pub fn save_session(paths: &[&Path], active: Option<usize>) {
+    let Some(dir) = data_dir() else { return };
+    let text: String = paths.iter().enumerate().map(|(i, p)| format!("{}{}\n", if Some(i) == active { "*" } else { "" }, p.display())).collect();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("session.txt"), text);
+}
+
+/// The last session's documents (those that still exist), and the active one's index.
+pub fn load_session() -> (Vec<PathBuf>, Option<usize>) {
+    let text = data_dir().and_then(|d| std::fs::read_to_string(d.join("session.txt")).ok()).unwrap_or_default();
+    let mut paths = Vec::new();
+    let mut active = None;
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let (star, p) = match line.strip_prefix('*') {
+            Some(p) => (true, p),
+            None => (false, line),
+        };
+        let p = PathBuf::from(p);
+        if p.exists() {
+            if star {
+                active = Some(paths.len());
+            }
+            paths.push(p);
+        }
+    }
+    (paths, active)
 }
 
 /// "just now", "12 min ago", "yesterday", "2026-03-14".

@@ -131,6 +131,11 @@ impl Doc {
         Ok((quads, text))
     }
 
+    /// Name recorded as the author of new highlights and drawings (`None` = none).
+    pub fn set_author(&mut self, author: Option<String>) {
+        self.author = author.filter(|a| !a.trim().is_empty());
+    }
+
     pub fn add_highlight(&mut self, page: usize, quads: &[Quad], color: [f32; 3]) -> Result<()> {
         if quads.is_empty() {
             bail!("nothing selected");
@@ -140,6 +145,9 @@ impl Doc {
             let quads: Vec<mupdf::Quad> = quads.iter().map(|q| mupdf::Quad { ul: pt(q[0]), ur: pt(q[1]), ll: pt(q[2]), lr: pt(q[3]) }).collect();
             let mut annot = page.add_highlight_annotation(quads)?;
             annot.set_color(rgb(color))?;
+            if let Some(a) = &doc.author {
+                annot.set_author(a)?;
+            }
             annot.update()?;
             Ok(())
         })
@@ -156,6 +164,9 @@ impl Doc {
             let mut annot = page.add_ink_annotation(strokes)?;
             annot.set_color(rgb(color))?;
             annot.set_border_width(width)?;
+            if let Some(a) = &doc.author {
+                annot.set_author(a)?;
+            }
             annot.update()?;
             Ok(())
         })
@@ -241,7 +252,9 @@ impl Doc {
         let tmp = path.with_extension("bookmark-save.pdf");
         self.save_copy(&tmp)?;
         std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+        let author = self.author.take();
         *self = Doc::open(&path)?; // the old handle points at the replaced file (and starts clean)
+        self.author = author;
         Ok(())
     }
 

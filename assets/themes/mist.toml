@@ -1,0 +1,8 @@
+# Cool greys with a sea-blue accent.
+name = "Mist"
+appearance = "light"
+
+[colors]
+background = "#e6eaed"
+text = "#333c45"
+accent = "#4f8aa3"

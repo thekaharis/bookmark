@@ -1,0 +1,9 @@
+# Blue-black, with a sea-green accent.
+name = "Ink"
+appearance = "dark"
+
+[colors]
+background = "#0f1318"
+text = "#cdd5de"
+accent = "#7db3a6"
+paper = "#e2e4e6"

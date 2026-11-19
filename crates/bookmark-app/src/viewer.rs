@@ -20,21 +20,24 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use crate::config::{self, Config, Mode, Recolor};
+use crate::prefs::{Change, Prefs, Target};
+
 use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Order, Rect, RichText,
-    Sense, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, Theme, Vec2, epaint::RectShape, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Order, Rect, RichText,
+    Sense, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, ThemePreference, Vec2, epaint::RectShape, pos2, vec2,
 };
 
 use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Keys};
-use crate::markup::{Markup, PageGeom, Request, SidebarAction, Tool};
+use crate::markup::{HIGHLIGHTS, INKS, Markup, PageGeom, Request, SidebarAction, Tool, WIDTHS};
 use bookmark_core::FieldKind;
 use crate::fill::Fill;
 use crate::finder::{Finder, FinderAction, Scope};
 use crate::recent::RecentStore;
-use crate::tabs::{self, DocState, OpenDoc, Tab, TabAction};
+use crate::tabs::{self, DocState, Fit, OpenDoc, Tab, TabAction};
 use crate::theme::{self, GUTTER, Palette, RADIUS_PAGE, RADIUS_PANE, TITLEBAR_H, TRAFFIC_LIGHTS_W};
 use crate::tools::{MergeDialog, SplitDialog};
 use crate::widgets::{self, TREE_ROW_H, TreeRow, cmd_button, icon_button};
@@ -53,8 +56,28 @@ const TOAST_FADE: f64 = 0.4;
 struct PageTex {
     tex: TextureHandle,
     scale: f32,
+    recolor: Option<[[u8; 3]; 2]>,
     bytes: usize,
 }
+
+/// Config changes not yet written to disk (written once edits pause).
+#[derive(Default)]
+struct Unsaved {
+    settings: bool,
+    keys: bool,
+    themes: Vec<usize>,
+    /// When the latest change was made.
+    since: f64,
+}
+
+impl Unsaved {
+    fn any(&self) -> bool {
+        self.settings || self.keys || !self.themes.is_empty()
+    }
+}
+
+/// Wait this long after the last change before writing config files.
+const SAVE_AFTER: f64 = 0.6;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum SideTab {
@@ -119,16 +142,24 @@ pub struct Viewer {
     quitting: bool,
     fill_shot_done: bool,
 
+    cfg: Config,
+    /// Pings when a config file changes on disk.
+    cfg_watch: Option<Receiver<()>>,
+    prefs: Prefs,
+    unsaved: Unsaved,
+    /// The font setting currently installed in egui.
+    font: Option<String>,
+
     shot: Option<DevShot>,
 }
 
 impl Viewer {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
-        theme::install(&cc.egui_ctx);
+        let ctx = &cc.egui_ctx;
         let shot = DevShot::from_env();
-        if let Some(t) = shot.as_ref().and_then(|s| s.theme) {
-            cc.egui_ctx.set_theme(t);
-        }
+        let (cfg, problems) = Config::load();
+        let cfg_watch = cfg.dir.clone().map(|d| config::watch(ctx.clone(), d));
+        let view = cfg.settings.view.clone();
         let (status_tx, status_rx) = mpsc::channel();
         let mut v = Self {
             worker: Worker::spawn(cc.egui_ctx.clone()),
@@ -139,9 +170,13 @@ impl Viewer {
             textures_for: None,
             idle: true,
             window_title: String::new(),
-            sidebar_open: true,
-            tabs_open: true,
-            side_tab: SideTab::Contents,
+            sidebar_open: view.sidebar,
+            tabs_open: view.tabs,
+            side_tab: match view.sidebar_tab {
+                config::SidebarTab::Contents => SideTab::Contents,
+                config::SidebarTab::Info => SideTab::Info,
+                config::SidebarTab::Markup => SideTab::Markup,
+            },
             keys: Keys::default(),
             recent: RecentStore::load(),
             finder: Finder::default(),
@@ -162,8 +197,18 @@ impl Viewer {
             quit_after_save: None,
             quitting: false,
             fill_shot_done: false,
+            cfg,
+            cfg_watch,
+            prefs: Prefs::default(),
+            unsaved: Unsaved::default(),
+            font: None,
             shot,
         };
+        v.apply_config(ctx);
+        v.markup_from_settings();
+        for p in problems {
+            v.toast(ctx, format!("Error: {p}"));
+        }
         if let Some(tab) = v.shot.as_ref().and_then(|s| s.tab) {
             v.side_tab = tab;
         }
@@ -173,8 +218,216 @@ impl Viewer {
         if let Some(tool) = v.shot.as_ref().and_then(|s| s.tool) {
             v.markup.tool = tool;
         }
-        v.open_paths(initial);
+        // No files given: pick up the last session's tabs, if that's wanted.
+        if initial.is_empty() && v.cfg.settings.files.reopen_tabs && v.shot.is_none() {
+            let (paths, active) = crate::recent::load_session();
+            v.open_paths(paths);
+            if let Some(t) = active.and_then(|i| v.tabs.get(i)) {
+                v.active = Some(t.id);
+            }
+        } else {
+            v.open_paths(initial);
+        }
         v
+    }
+
+    // ------------------------------------------------------------------ config
+
+    /// Put the configuration into effect: look, fonts, keys, and the rest.
+    fn apply_config(&mut self, ctx: &egui::Context) {
+        let s = &self.cfg.settings;
+        let a = &s.appearance;
+        let mut look = theme::Look {
+            light: self.cfg.theme(&a.light_theme, false).0.palette(),
+            dark: self.cfg.theme(&a.dark_theme, true).0.palette(),
+            scale: a.font_size / theme::BASE_FONT_SIZE,
+            motion: if a.reduce_motion { 0.0 } else { 1.0 },
+        };
+        for pal in [&mut look.light, &mut look.dark] {
+            if let Some(accent) = theme::parse_hex(&a.accent) {
+                pal.accent = accent;
+                pal.accent_text = theme::on(accent);
+            }
+            pal.round = a.roundness;
+        }
+        theme::apply(ctx, look);
+        // The screenshot harness may pin a theme.
+        match self.shot.as_ref().and_then(|s| s.theme) {
+            Some(t) => ctx.set_theme(t),
+            None => ctx.set_theme(match a.mode {
+                Mode::System => ThemePreference::System,
+                Mode::Light => ThemePreference::Light,
+                Mode::Dark => ThemePreference::Dark,
+            }),
+        }
+
+        // Fonts are only reloaded when the setting changes (it rebuilds the glyph atlas).
+        if self.font.as_deref() != Some(a.font.as_str()) {
+            let font = a.font.clone();
+            let (regular, medium) = if font.trim().is_empty() {
+                theme::default_fonts()
+            } else {
+                match crate::fonts::resolve(&font, crate::recent::data_dir().as_deref()) {
+                    Ok((r, m)) => (Some(r), m),
+                    Err(e) => {
+                        self.toast(ctx, format!("Error: font: {e}"));
+                        theme::default_fonts()
+                    }
+                }
+            };
+            theme::set_fonts(ctx, regular, medium);
+            self.font = Some(font);
+        }
+
+        let s = &self.cfg.settings;
+        keys::set_keymap(self.cfg.keymap.clone());
+        self.worker.set_author(&s.markup.author);
+        self.recent.set_limit(s.files.recent_limit);
+        let names = [(s.appearance.light_theme.clone(), false), (s.appearance.dark_theme.clone(), true)];
+        for (name, dark) in names {
+            if !self.cfg.theme(&name, dark).1 {
+                let msg = format!("Error: no {} theme called \"{name}\"; using Bookmark's", if dark { "dark" } else { "light" });
+                if !self.toasts.iter().any(|t| t.text == msg) {
+                    self.toast(ctx, msg);
+                }
+            }
+        }
+    }
+
+    /// The highlighter and pen the settings ask for.
+    fn markup_from_settings(&mut self) {
+        let m = &self.cfg.settings.markup;
+        let find = |list: &[(&str, [f32; 3])], name: &str| list.iter().position(|(n, _)| n.eq_ignore_ascii_case(name));
+        self.markup.highlight = find(&HIGHLIGHTS, &m.highlight).unwrap_or(0);
+        self.markup.ink = find(&INKS, &m.pen).unwrap_or(0);
+        self.markup.width = WIDTHS.iter().position(|&w| w == m.pen_width).unwrap_or(1);
+    }
+
+    /// Remember highlighter and pen choices made in the sidebar.
+    fn markup_to_settings(&mut self, now: f64) {
+        let m = &mut self.cfg.settings.markup;
+        let (h, i, w) = (HIGHLIGHTS[self.markup.highlight].0, INKS[self.markup.ink].0, WIDTHS[self.markup.width]);
+        if !m.highlight.eq_ignore_ascii_case(h) || !m.pen.eq_ignore_ascii_case(i) || m.pen_width != w {
+            (m.highlight, m.pen, m.pen_width) = (h.to_lowercase(), i.to_lowercase(), w);
+            self.unsaved.settings = true;
+            self.unsaved.since = now;
+        }
+    }
+
+    /// Apply what Preferences changed, and queue it for saving.
+    fn prefs_changed(&mut self, ctx: &egui::Context, changes: Vec<Change>) {
+        if changes.is_empty() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let mut apply = false;
+        for c in changes {
+            match c {
+                Change::Settings => {
+                    self.unsaved.settings = true;
+                    self.markup_from_settings();
+                    apply = true;
+                }
+                Change::Keys => {
+                    self.unsaved.keys = true;
+                    apply = true;
+                }
+                Change::Theme(i) => {
+                    if !self.unsaved.themes.contains(&i) {
+                        self.unsaved.themes.push(i);
+                    }
+                    apply = true;
+                }
+                Change::Themes => {
+                    // Saved already; indices of unsaved themes may have moved.
+                    self.flush_config(ctx);
+                    apply = true;
+                }
+                Change::ClearRecent => {
+                    self.recent.clear();
+                    self.recent.save();
+                }
+                Change::Edit(target) => self.edit_config_file(ctx, target),
+            }
+            self.unsaved.since = now;
+        }
+        if apply {
+            self.apply_config(ctx);
+        }
+    }
+
+    /// Write queued config changes. With `force` false, only once edits have paused.
+    fn save_config(&mut self, ctx: &egui::Context, force: bool) {
+        if !self.unsaved.any() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let wait = SAVE_AFTER - (now - self.unsaved.since);
+        if !force && wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        self.flush_config(ctx);
+    }
+
+    fn flush_config(&mut self, ctx: &egui::Context) {
+        let u = std::mem::take(&mut self.unsaved);
+        let mut errors = Vec::new();
+        if u.settings {
+            errors.extend(self.cfg.save_settings().err());
+        }
+        if u.keys {
+            errors.extend(self.cfg.save_keys().err());
+        }
+        for i in u.themes {
+            if i < self.cfg.themes.len() && !self.cfg.themes[i].builtin() {
+                errors.extend(self.cfg.save_theme(i).err());
+            }
+        }
+        for e in errors {
+            self.toast(ctx, format!("Error: couldn't save settings: {e:#}"));
+        }
+    }
+
+    /// Open a config file in the text editor (writing it first if it doesn't exist yet).
+    fn edit_config_file(&mut self, ctx: &egui::Context, target: Target) {
+        self.flush_config(ctx);
+        let path = match target {
+            Target::Settings => self.cfg.settings_path(),
+            Target::Keys => self.cfg.keys_path(),
+            Target::Themes => self.cfg.themes_dir(),
+            Target::Theme(i) => self.cfg.themes.get(i).and_then(|t| t.file.clone()),
+        };
+        let Some(path) = path else { return };
+        let made = match target {
+            Target::Settings if !path.exists() => self.cfg.save_settings(),
+            Target::Keys if !path.exists() => self.cfg.save_keys(),
+            Target::Themes => std::fs::create_dir_all(&path).map_err(Into::into),
+            _ => Ok(()),
+        };
+        match made {
+            Ok(()) => config::reveal(&path),
+            Err(e) => self.toast(ctx, format!("Error: {e:#}")),
+        }
+    }
+
+    /// Pick up config files edited outside Bookmark.
+    fn watch_config(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.cfg_watch else { return };
+        if rx.try_iter().count() == 0 {
+            return;
+        }
+        let mut problems = Vec::new();
+        let changed = self.cfg.reload(&mut problems);
+        for p in problems {
+            self.toast(ctx, format!("Error: {p}"));
+        }
+        if changed.any() {
+            if changed.settings {
+                self.markup_from_settings();
+            }
+            self.apply_config(ctx);
+        }
     }
 
     // -------------------------------------------------------------------- tabs
@@ -206,7 +459,7 @@ impl Viewer {
             let id = self.next_id;
             self.next_id += 1;
             self.worker.open(id, path.clone());
-            self.tabs.insert(insert_at, Tab::new(id, path));
+            self.tabs.insert(insert_at, Tab::new(id, path, self.cfg.settings.view.zoom));
             insert_at += 1;
             focus.get_or_insert(id);
         }
@@ -279,7 +532,7 @@ impl Viewer {
 
     /// A modal dialog owns the keyboard and covers the page controls.
     fn dialog_open(&self) -> bool {
-        self.merge.open || self.split.open || self.finder.open || self.help_open || self.confirm.is_some()
+        self.merge.open || self.split.open || self.finder.open || self.help_open || self.prefs.open || self.confirm.is_some()
     }
 
     fn toast(&mut self, ctx: &egui::Context, text: String) {
@@ -300,9 +553,10 @@ impl Viewer {
                         t.state = DocState::Ready(OpenDoc::new(info.sizes, outline, meta));
                         t.pending_scroll = Some(Vec2::ZERO);
                         // Pick up where you left off, with your markers.
+                        let restore = self.cfg.settings.files.restore_position;
                         if let Some(r) = self.recent.get(&t.path) {
                             t.markers = r.markers;
-                            if r.page > 0 && r.page < pages {
+                            if restore && r.page > 0 && r.page < pages {
                                 t.jump_to(r.page, None);
                                 t.current_page = r.page; // shown in the tab strip before the tab is first drawn
                             }
@@ -327,11 +581,12 @@ impl Viewer {
                         Some(t) => {
                             t.tex.set(image, TextureOptions::LINEAR);
                             t.scale = job.scale;
+                            t.recolor = job.recolor;
                             t.bytes = bytes;
                         }
                         None => {
                             let tex = ctx.load_texture(format!("page-{}", job.page), image, TextureOptions::LINEAR);
-                            self.textures.insert(job.page, PageTex { tex, scale: job.scale, bytes });
+                            self.textures.insert(job.page, PageTex { tex, scale: job.scale, recolor: job.recolor, bytes });
                         }
                     }
                 }
@@ -423,7 +678,7 @@ impl Viewer {
 
     /// Run one command, from the keyboard or a button.
     fn execute(&mut self, ctx: &egui::Context, cmd: Cmd) {
-        const LINE: f32 = 48.0;
+        let line = self.cfg.settings.view.scroll_step;
         let h = self.canvas_h;
         match cmd {
             Cmd::Open => self.finder.show_scope(Scope::All, &self.recent, ctx),
@@ -461,7 +716,12 @@ impl Viewer {
             Cmd::PrevTab => self.cycle_tab(-1),
             Cmd::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Cmd::ToggleTabs => self.tabs_open = !self.tabs_open,
-            Cmd::ToggleTheme => ctx.set_theme(if theme::palette(ctx).dark { Theme::Light } else { Theme::Dark }),
+            Cmd::ToggleTheme => {
+                // Flip what's showing, and remember it.
+                self.cfg.settings.appearance.mode = if theme::palette(ctx).dark { Mode::Light } else { Mode::Dark };
+                self.prefs_changed(ctx, vec![Change::Settings]);
+            }
+            Cmd::Preferences => self.prefs.open = !self.prefs.open,
             Cmd::ShowContents | Cmd::FindContents => {
                 self.sidebar_open = true;
                 self.side_tab = SideTab::Contents;
@@ -474,7 +734,7 @@ impl Viewer {
             Cmd::Help => self.help_open = !self.help_open,
             Cmd::GotoPage => self.focus_page_input = true,
             _ => {
-                let msg = self.tab_mut().and_then(|tab| tab_command(tab, cmd, LINE, h));
+                let msg = self.tab_mut().and_then(|tab| tab_command(tab, cmd, line, h));
                 if let Some(m) = msg {
                     self.toast(ctx, m);
                 }
@@ -530,6 +790,7 @@ impl Viewer {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
                 button(ui, Icon::SidebarRight, "Toggle tabs", Cmd::ToggleTabs);
+                button(ui, Icon::Gear, "Preferences", Cmd::Preferences);
                 button(ui, Icon::Theme, if p.dark { "Light theme" } else { "Dark theme" }, Cmd::ToggleTheme);
                 button(ui, Icon::Keyboard, "Keyboard shortcuts", Cmd::Help);
                 let has_doc = self.tab().is_some_and(|t| t.doc().is_some());
@@ -639,7 +900,8 @@ impl Viewer {
         let c = r.center() - vec2(0.0, 30.0);
         icons::paint(ui.painter(), Icon::Document, icons::square(c - vec2(0.0, 44.0), 44.0), p.faint);
         ui.painter().text(c + vec2(0.0, 6.0), Align2::CENTER_CENTER, "No document open", theme::medium(14.0), p.text);
-        ui.painter().text(c + vec2(0.0, 28.0), Align2::CENTER_CENTER, "⌘O to open, or drop PDFs anywhere", theme::mono(12.0), p.muted);
+        let open = keys::quick(Cmd::Open).map_or_else(|| "Open a PDF".to_owned(), |k| format!("{k} to open"));
+        ui.painter().text(c + vec2(0.0, 28.0), Align2::CENTER_CENTER, format!("{open}, or drop PDFs anywhere"), theme::mono(12.0), p.muted);
         let btn = Rect::from_center_size(c + vec2(0.0, 70.0), vec2(120.0, 30.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(btn).layout(Layout::top_down(Align::Center)), |ui| {
             if widgets::button(ui, "Open file", true).clicked() {
@@ -652,14 +914,24 @@ impl Viewer {
         let ppp = ui.ctx().pixels_per_point();
         let avail = ui.available_size();
         let Some(i) = self.active_idx() else { return };
+        let view = &self.cfg.settings.view;
+        let (gap, recolor) = (view.page_gap, view.recolor);
         let Viewer { tabs, textures, textures_for, worker, idle, markup, fill, .. } = self;
         let tab = &mut tabs[i];
+        // Recoloured pages come from the worker already tinted; others get the theme's paper tint.
+        let recolor = match recolor {
+            Recolor::Always => true,
+            Recolor::Dark => p.dark,
+            Recolor::Off => false,
+        }
+        .then(|| [p.recolor_paper, p.recolor_ink].map(|c| [c.r(), c.g(), c.b()]));
+        let tint = if recolor.is_some() { Color32::WHITE } else { p.page_tint };
         if *textures_for != Some(tab.id) {
             // Switched tabs: free the previous tab's pages.
             textures.clear();
             *textures_for = Some(tab.id);
         }
-        tab.layout(avail.x);
+        tab.layout(avail, gap);
         let (zoom, markers) = (tab.zoom, tab.markers);
         let DocState::Ready(doc) = &tab.state else { return };
 
@@ -685,8 +957,8 @@ impl Viewer {
                 let s = doc.sizes[i];
                 let size = vec2(s.width * zoom, s.height * zoom);
                 let rect = Rect::from_min_size(origin + vec2((content.x - size.x) / 2.0, doc.tops[i]), size).round_to_pixels(ppp);
-                painter.add(shadow.as_shape(rect, RADIUS_PAGE));
-                let paper = RectShape::filled(rect, RADIUS_PAGE, p.page_tint);
+                painter.add(shadow.as_shape(rect, p.r(RADIUS_PAGE)));
+                let paper = RectShape::filled(rect, p.r(RADIUS_PAGE), tint);
                 match tex_ref.get(&i) {
                     // A stale-resolution texture is stretched until the sharp one arrives.
                     Some(t) => painter.add(paper.with_texture(t.tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))),
@@ -747,8 +1019,8 @@ impl Viewer {
         let jobs: Vec<Job> = order
             .into_iter()
             .filter(|pg| !tab.failed_pages.contains(pg))
-            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg) })
-            .filter(|job| textures.get(&job.page).is_none_or(|t| (t.scale - job.scale).abs() >= 0.01))
+            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg), recolor })
+            .filter(|job| textures.get(&job.page).is_none_or(|t| (t.scale - job.scale).abs() >= 0.01 || t.recolor != job.recolor))
             .collect();
         *idle = jobs.is_empty();
         worker.want(jobs);
@@ -814,7 +1086,7 @@ impl Viewer {
                             egui::Label::new(RichText::new(format!("{:.0}%", tab.zoom * 100.0)).color(p.text)).selectable(false),
                         );
                         button(ui, Icon::Plus, "Zoom in", Cmd::ZoomIn, false);
-                        button(ui, Icon::FitWidth, "Fit width", Cmd::FitWidth, tab.fit_width);
+                        button(ui, Icon::FitWidth, "Fit width", Cmd::FitWidth, tab.fit == Fit::Width);
                     });
                 });
             });
@@ -999,7 +1271,8 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
             let filled = fillable.iter().filter(|f| if f.on_state.is_some() { f.is_on() } else { !f.value.is_empty() }).count();
             section(ui, "Form", &[("Fields", &format!("{} fields · {filled} filled", fillable.len()))]);
             ui.add_space(6.0);
-            reset = widgets::small_button(ui, "Reset form", false).on_hover_text("Clear every field (undo with ^U)").clicked();
+            let undo = keys::primary(Cmd::Undo).map(|k| format!(" (undo with {k})")).unwrap_or_default();
+            reset = widgets::small_button(ui, "Reset form", false).on_hover_text(format!("Clear every field{undo}")).clicked();
         }
 
         section(ui, "History", &[("Created", &created), ("Modified", &modified), ("Creator", &m.creator), ("Producer", &m.producer)]);
@@ -1007,7 +1280,12 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
         let set: Vec<String> =
             tab.markers.iter().enumerate().filter_map(|(d, m)| m.map(|(pg, _)| format!("{d} → p. {}", pg + 1))).collect();
         let markers = if set.is_empty() { "None yet".to_owned() } else { set.join("   ") };
-        section(ui, "Markers", &[("^K 0–9 sets · ^Q 0–9 jumps", &markers)]);
+        let how = format!(
+            "{} sets · {} jumps",
+            keys::primary(Cmd::SetMarker(0)).unwrap_or_else(|| "—".into()),
+            keys::primary(Cmd::GotoMarker(0)).unwrap_or_else(|| "—".into())
+        );
+        section(ui, "Markers", &[(&how, &markers)]);
 
         let held = format!("{cached}  ·  {:.1} MB", tex_bytes as f64 / 1e6);
         let tabs_note = format!("{open_tabs}  (only the active one holds pages)");
@@ -1027,6 +1305,9 @@ impl eframe::App for Viewer {
             return;
         }
         self.fill.take_tabs(&mut raw_input.events);
+        if self.dialog_open() {
+            self.fill.end_frame(); // not for a form behind a dialog
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1034,6 +1315,22 @@ impl eframe::App for Viewer {
             self.remember_tab(i);
         }
         self.recent.save();
+        if self.shot.is_none() {
+            let paths: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();
+            crate::recent::save_session(&paths, self.active_idx());
+        }
+        let u = std::mem::take(&mut self.unsaved);
+        if u.settings {
+            let _ = self.cfg.save_settings();
+        }
+        if u.keys {
+            let _ = self.cfg.save_keys();
+        }
+        for i in u.themes {
+            if self.cfg.themes.get(i).is_some_and(|t| !t.builtin()) {
+                let _ = self.cfg.save_theme(i);
+            }
+        }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -1042,6 +1339,7 @@ impl eframe::App for Viewer {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.watch_config(&ctx);
         let p = theme::palette(&ctx);
         self.handle_events(&ctx);
         self.handle_input(&ctx);
@@ -1061,7 +1359,7 @@ impl eframe::App for Viewer {
             Frame::new()
                 .fill(fill)
                 .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(RADIUS_PANE))
+                .corner_radius(CornerRadius::same(p.r(RADIUS_PANE)))
         };
 
         if self.sidebar_open {
@@ -1113,6 +1411,15 @@ impl eframe::App for Viewer {
         if self.help_open {
             self.help_open = help_modal(&ctx, &p);
         }
+        if self.prefs.open {
+            let changes = self.prefs.show(&ctx, &mut self.cfg, self.recent.entries.len());
+            self.prefs_changed(&ctx, changes);
+            if !self.prefs.open {
+                self.save_config(&ctx, true); // closing Preferences writes everything
+            }
+        }
+        self.markup_to_settings(ctx.input(|i| i.time));
+        self.save_config(&ctx, false);
         self.confirm_ui(&ctx, &p);
 
         // Keep reading positions on disk, at most every few seconds.
@@ -1257,6 +1564,10 @@ impl Viewer {
                     self.finder.set_query(&std::env::var("BOOKMARK_QUERY").unwrap_or_default());
                 }
                 "help" => self.help_open = true,
+                "prefs" => {
+                    let section = std::env::var("BOOKMARK_PREFS").ok().and_then(|s| crate::prefs::Section::parse(&s));
+                    self.prefs.show_section(section.unwrap_or(crate::prefs::Section::Appearance));
+                }
                 _ => {}
             }
         }
@@ -1304,7 +1615,10 @@ fn tab_command(tab: &mut Tab, cmd: Cmd, line: f32, h: f32) -> Option<String> {
         }
         Cmd::GotoMarker(d) => match tab.markers[d as usize] {
             Some((pg, off)) => tab.leap_to(pg, Some(off)),
-            None => return Some(format!("Marker {d} isn't set. ^K {d} sets it")),
+            None => {
+                let how = keys::keymap().seqs(Cmd::SetMarker(0)).first().map(|s| format!(". {} sets it", s.label().replace("0–9", &d.to_string())));
+                return Some(format!("Marker {d} isn't set{}", how.unwrap_or_default()));
+            }
         },
         Cmd::SetMarker(d) => {
             tab.markers[d as usize] = Some((page, off));
@@ -1313,7 +1627,8 @@ fn tab_command(tab: &mut Tab, cmd: Cmd, line: f32, h: f32) -> Option<String> {
         Cmd::ZoomIn => tab.zoom_by(1.25, h),
         Cmd::ZoomOut => tab.zoom_by(1.0 / 1.25, h),
         Cmd::ActualSize => tab.set_zoom(1.0, h),
-        Cmd::FitWidth => tab.fit_width = !tab.fit_width,
+        Cmd::FitWidth => tab.toggle_fit(Fit::Width),
+        Cmd::FitPage => tab.toggle_fit(Fit::Page),
         _ => {}
     }
     None
@@ -1352,7 +1667,7 @@ fn help_modal(ctx: &egui::Context, p: &Palette) -> bool {
         ui.add_space(14.0);
         keys::help_ui(ui, p);
     });
-    close |= ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::J) || i.consume_key(Modifiers::NONE, Key::F1));
+    close |= keys::take(ctx, Cmd::Help);
     !(close || resp.should_close())
 }
 

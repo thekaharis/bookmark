@@ -39,7 +39,7 @@ fn icon_impl(ui: &mut Ui, icon: Icon, on: bool, tip: impl FnOnce() -> String) ->
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, RADIUS_CTRL, bg);
+        ui.painter().rect_filled(rect, p.r(RADIUS_CTRL), bg);
         let fg = if !enabled {
             p.faint
         } else if resp.hovered() || on {
@@ -85,7 +85,7 @@ fn button_sized(ui: &mut Ui, label: &str, primary: bool, height: f32, pad: f32) 
             let bg = if resp.hovered() && enabled { p.hover } else { Color32::TRANSPARENT };
             (bg, if enabled { p.text } else { p.faint }, Stroke::new(1.0, p.border))
         };
-        ui.painter().rect(rect, RADIUS_CTRL, bg, stroke, StrokeKind::Inside);
+        ui.painter().rect(rect, p.r(RADIUS_CTRL), bg, stroke, StrokeKind::Inside);
         ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
     }
     resp
@@ -96,7 +96,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let p = theme::palette(ui.ctx());
     let width = ui.available_width();
     let (outer, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-    ui.painter().rect_filled(outer, RADIUS_CTRL + 1, p.hover);
+    ui.painter().rect_filled(outer, p.r(RADIUS_CTRL + 1), p.hover);
     let seg_w = (outer.width() - 4.0) / options.len() as f32;
     for (i, (opt, label)) in options.iter().enumerate() {
         let r = egui::Rect::from_min_size(outer.min + vec2(2.0 + i as f32 * seg_w, 2.0), vec2(seg_w, outer.height() - 4.0));
@@ -106,7 +106,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             *value = *opt;
         }
         if on {
-            ui.painter().rect(r, RADIUS_CTRL, p.pane, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            ui.painter().rect(r, p.r(RADIUS_CTRL), p.pane, Stroke::new(1.0, p.border), StrokeKind::Inside);
         }
         let fg = if on || resp.hovered() { p.text } else { p.muted };
         let font = if on { theme::medium(11.5) } else { theme::mono(11.5) };
@@ -117,7 +117,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 /// Search box with a leading magnifier, borderless until focused.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let p = theme::palette(ui.ctx());
-    let frame = Frame::new().fill(Color32::TRANSPARENT).corner_radius(RADIUS_CTRL).inner_margin(Margin::symmetric(8, 4));
+    let frame = Frame::new().fill(Color32::TRANSPARENT).corner_radius(p.r(RADIUS_CTRL)).inner_margin(Margin::symmetric(8, 4));
     frame
         .show(ui, |ui| {
             let row = vec2(ui.available_width(), 20.0);
@@ -162,7 +162,7 @@ impl TreeRow<'_> {
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, RADIUS_CTRL, bg);
+        ui.painter().rect_filled(rect, p.r(RADIUS_CTRL), bg);
 
         let indent = 8.0 + self.depth as f32 * 14.0;
         let chevron_rect = egui::Rect::from_center_size(egui::pos2(rect.min.x + indent + 6.0, rect.center().y), vec2(16.0, 16.0));
@@ -234,7 +234,7 @@ pub fn floating_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.pane)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(p.r(12)))
         .inner_margin(Margin::symmetric(6, 4))
         .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: p.shadow })
 }
@@ -244,13 +244,68 @@ pub fn modal_frame(p: &Palette, margin: i8) -> Frame {
     Frame::new()
         .fill(p.pane)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(p.r(14)))
         .inner_margin(Margin::same(margin))
         .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: p.shadow })
 }
 
 pub fn backdrop(p: &Palette) -> Color32 {
     Color32::from_black_alpha(if p.dark { 120 } else { 40 })
+}
+
+/// An on/off switch. Returns true when flipped.
+pub fn toggle(ui: &mut Ui, on: &mut bool) -> bool {
+    let p = theme::palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 18.0), Sense::CLICK);
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        *on = !*on;
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, theme::anim(0.12) as f32);
+    let track = theme::mix(p.selected, p.accent, t);
+    ui.painter().rect(rect, p.r(9), track, Stroke::new(1.0, theme::mix(p.border, p.accent, t)), StrokeKind::Inside);
+    let x = egui::lerp(rect.min.x + 9.0..=rect.max.x - 9.0, t);
+    let knob = if p.dark { theme::mix(p.muted, p.accent_text, t) } else { Color32::WHITE };
+    ui.painter().circle(egui::pos2(x, rect.center().y), 6.5, knob, Stroke::new(1.0, p.border.gamma_multiply(1.0 - t)));
+    resp.clicked()
+}
+
+/// `−  12.5 pt  +`: a number nudged in steps. Returns true when changed.
+pub fn stepper(ui: &mut Ui, value: &mut f32, step: f32, range: std::ops::RangeInclusive<f32>, text: impl Fn(f32) -> String) -> bool {
+    let p = theme::palette(ui.ctx());
+    let before = *value;
+    let (lo, hi) = (*range.start(), *range.end());
+    let galley = ui.painter().layout_no_wrap(text(*value), theme::medium(12.0), p.text);
+    let mid_w = galley.size().x.max(ui.painter().layout_no_wrap(text(hi), theme::medium(12.0), p.text).size().x) + 16.0;
+    // Measured up front, so the control is exactly its size in any layout.
+    let (rect, _) = ui.allocate_exact_size(vec2(26.0 + mid_w + 26.0 + 2.0, 28.0), Sense::hover());
+    ui.painter().rect(rect, p.r(RADIUS_CTRL), p.pane, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
+    let mut nudge = |r: egui::Rect, icon, tip, enabled: bool| {
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        c.add_enabled_ui(enabled, |ui| icon_button(ui, icon, tip).clicked()).inner
+    };
+    let less = nudge(egui::Rect::from_min_size(rect.min + vec2(1.0, 1.0), vec2(26.0, 26.0)), Icon::Minus, "Less", *value > lo);
+    let more = nudge(egui::Rect::from_min_size(rect.right_top() + vec2(-27.0, 1.0), vec2(26.0, 26.0)), Icon::Plus, "More", *value < hi);
+    // Snap to the step grid, so 12.5 + 1 = 13.5 but 12.3 + 1 = 13.
+    for (hit, dir) in [(less, -1.0), (more, 1.0)] {
+        if hit {
+            *value = (((*value / step).round() + dir) * step).clamp(lo, hi);
+        }
+    }
+    *value != before
+}
+
+/// A round colour swatch; `on` rings it. `fill` may be translucent.
+pub fn swatch(ui: &mut Ui, fill: Color32, on: bool, tip: &str) -> Response {
+    let p = theme::palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::CLICK);
+    let resp = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+    if on {
+        ui.painter().circle_stroke(rect.center(), 11.0, Stroke::new(1.5, p.text));
+    }
+    ui.painter().circle(rect.center(), 8.0, fill, Stroke::new(1.0, p.border));
+    resp
 }
 
 pub fn vsep(ui: &mut Ui) {

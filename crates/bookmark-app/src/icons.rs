@@ -31,6 +31,9 @@ pub enum Icon {
     Eraser,
     Undo,
     Redo,
+    Gear,
+    Palette,
+    Reset,
 }
 
 pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
@@ -153,6 +156,41 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             p.add(Shape::line(arc, stroke));
             line(&[at(flip(12.5), 9.5), at(flip(12.5), 12.5)]);
             line(&[at(flip(1.5), 7.5), at(flip(3.5), 9.8), at(flip(5.5), 7.5)]);
+        }
+        Icon::Gear => {
+            // A cog: eight short teeth around a ring with a hole.
+            p.circle_stroke(c, 4.2 * u, stroke);
+            p.circle_stroke(c, 1.6 * u, stroke);
+            for i in 0..8 {
+                let d = Vec2::angled(TAU * i as f32 / 8.0);
+                line(&[c + d * 4.2 * u, c + d * 6.4 * u]);
+            }
+        }
+        Icon::Palette => {
+            // A painter's palette: a round board with a thumb notch and three dabs.
+            let pts: Vec<Pos2> = (0..=28)
+                .map(|i| {
+                    let a = 0.55 + (TAU - 1.1) * i as f32 / 28.0;
+                    c + Vec2::angled(a) * 6.2 * u
+                })
+                .chain([at(11.2, 10.6), at(10.4, 9.6)])
+                .collect();
+            p.add(Shape::closed_line(pts, stroke));
+            for (x, y) in [(5.2, 6.4), (8.2, 4.6), (11.2, 6.2)] {
+                p.circle_filled(at(x, y), 1.05 * u, color);
+            }
+        }
+        Icon::Reset => {
+            // ↺: most of a circle with an arrowhead at its open end.
+            let arc: Vec<Pos2> = (0..=20)
+                .map(|i| {
+                    let a = -PI * 0.5 + (TAU * 0.78) * i as f32 / 20.0;
+                    c + Vec2::angled(a) * 5.0 * u
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+            line(&[at(8.0, 3.0), at(5.6, 1.4)]);
+            line(&[at(8.0, 3.0), at(5.8, 5.0)]);
         }
         Icon::Document => {
             line(&[at(10.0, 1.5), at(3.5, 1.5), at(3.5, 14.5), at(12.5, 14.5), at(12.5, 4.0), at(10.0, 1.5)]);

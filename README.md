@@ -15,6 +15,7 @@ macOS app bundle (with the icon from `assets/brand/icon-light.svg`):
 
 ```bash
 cargo xtask bundle     # → target/release/Bookmark.app
+python3 assets/brand/logo.py   # redraw the logo SVGs (pixel grids live in that script)
 cargo xtask icons      # re-render Bookmark.icns + icon-256.png after changing the logo
 ```
 
@@ -46,10 +47,11 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `V` `H` `P` `E` · `^U` / ⌘Z · ⌘⇧Z | select / highlight / draw / erase tool · undo · redo |
 | `^K R` · `^K W` | merge PDFs · split pages |
 | `^N` `^P` | next / previous tab |
-| `^O =` `^O −` `^O 1` `^O W` | zoom in / out / 100% / fit width |
+| `^O =` `^O −` `^O 1` `^O W` `^O F` | zoom in / out / 100% / fit width / fit page |
 | `^O B` `^O T` `^O C` `^O I` `^O D` | sidebar · tabs · contents · info · dark/light |
+| `^O P` · ⌘, | preferences |
 
-The usual macOS chords still work too (⌘O, ⌘W, ⌘⇧O, ⌘S, ⌘±, ⌘0, ⌘B, ⌘⇧B, ⌘[, ⌃Tab, ⌘1–9), as do arrows, Space, PgUp/PgDn, Home/End. Tabs can also be reordered by dragging and closed with a middle-click.
+The usual macOS chords still work too (⌘O, ⌘W, ⌘⇧O, ⌘S, ⌘±, ⌘0, ⌘B, ⌘⇧B, ⌘[, ⌃Tab, ⌘1–9), as do arrows, Space, PgUp/PgDn, Home/End. Tabs can also be reordered by dragging and closed with a middle-click. Every shortcut can be changed (see *Preferences* below).
 
 **Highlighting and drawing.** The *Markup* tab in the sidebar (`^O M`) holds the tools: Highlight (drag across text), Draw (freehand, five colours, three widths), Erase (click or drag over marks) and Select (click a mark, ⌫ deletes; Esc steps back). It lists every highlight and drawing in the document with its text; click one to jump there. Marks are standard PDF annotations, so other readers show them. Saving (`^K S`, ⌘S) appends the changes to the file; closing or quitting with unsaved marks asks first. Files inside app bundles can't be saved in place; use *Save a copy*.
 
@@ -61,7 +63,24 @@ Bookmark remembers recently opened files, the page you were on, and your markers
 
 On Windows and Linux, Ctrl+X/C/V are taken by the clipboard before Bookmark sees them; use the arrow and PgUp/PgDn alternatives there.
 
-The UI follows the system light/dark setting (toggle with the ◐ button) and uses SF Mono from macOS, falling back to Menlo, then to the built-in Hack.
+### Preferences, themes and shortcuts
+
+Preferences (⌘, or `^O P`, or the gear in the title bar) has six pages: *Appearance* (light/dark/system, a light and a dark theme, accent colour, font, text size, corner roundness, reduced motion), *Themes* (browse, duplicate and edit themes, colour by colour), *Viewing* (default zoom: fit width, fit page or a fixed percentage; page gap; page recolouring for night reading; line-scroll distance; which panes show at startup), *Markup* (default highlighter, pen and width; your author name, saved with your marks), *Files* (reopen at the last page, reopen last session's tabs, how many recent files to keep) and *Shortcuts* (click + and press keys; two-key sequences after a prefix work too; a key already in use moves over and you're told from where).
+
+Everything there is stored in plain TOML files that are just as easy to edit by hand:
+
+```text
+~/.config/bookmark/          (%APPDATA%\Bookmark on Windows; BOOKMARK_CONFIG_DIR overrides)
+  settings.toml              every preference, each with a comment
+  keys.toml                  every command and its shortcuts, e.g. save = ["ctrl+k s", "cmd+s"]
+  themes/*.toml              your themes
+```
+
+Files are only written when you change something in Preferences, and writing keeps your comments and layout. Edits made in an editor apply within a second of saving; a file with a mistake is reported (with the line) and the last good version stays in use. In `keys.toml`, any chord that starts a two-key shortcut becomes a prefix with its own menu, so you can make your own `^G …` family; `[]` turns a command off.
+
+A theme needs only a name, `appearance = "light"` or `"dark"`, and whatever colours you want to set: anything left out is derived from its background, text and accent, so three colours make a complete theme. The six built-in themes (Bookmark Light and Dark, Paper, Mist, Ink, Ember) live in [`assets/themes`](assets/themes) and make good starting points. *Recolour pages* turns white paper and black ink into the theme's paper and ink colours while keeping hues, so diagrams stay readable at night.
+
+The default font is SF Mono from macOS (falling back to Menlo, then the built-in Hack); any installed family or a font file can be chosen instead.
 
 See [ROADMAP.md](ROADMAP.md) for architecture, measurements and plans.
 

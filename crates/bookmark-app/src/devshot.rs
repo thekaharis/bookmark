@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! BOOKMARK_SHOT=out.ppm BOOKMARK_THEME=light BOOKMARK_PAGE=20 \
-//! BOOKMARK_TAB=info|markup BOOKMARK_TOOL=highlight|pen|eraser BOOKMARK_DIALOG=merge|split|recent|help BOOKMARK_PREFIX=K|Q|O \
-//! BOOKMARK_DIRTY=1 BOOKMARK_FIELD=email BOOKMARK_TYPE=Test BOOKMARK_ACTIVE=2 BOOKMARK_DATA_DIR=/tmp/x bookmark a.pdf b.pdf
+//! BOOKMARK_TAB=info|markup BOOKMARK_TOOL=highlight|pen|eraser BOOKMARK_DIALOG=merge|split|recent|help|prefs BOOKMARK_PREFS=themes BOOKMARK_PREFIX=K|Q|O \
+//! BOOKMARK_DIRTY=1 BOOKMARK_FIELD=email BOOKMARK_TYPE=Test BOOKMARK_ACTIVE=2 BOOKMARK_DATA_DIR=/tmp/x \
+//! BOOKMARK_SIZE=1440x900 bookmark a.pdf b.pdf
 //! ```
 //! Used to review the UI without driving it by hand. Inert unless
 //! `BOOKMARK_SHOT` is set.
@@ -25,7 +26,7 @@ pub struct DevShot {
     pub tool: Option<Tool>,
     pub dialog: Option<String>,
     /// Start with a WordStar prefix pending (K, Q or O) to show its menu.
-    pub prefix: Option<crate::keys::Prefix>,
+    pub prefix: Option<crate::keys::Chord>,
     settled: u32,
     requested: bool,
 }
@@ -51,12 +52,7 @@ impl DevShot {
                 _ => Tool::Select,
             }),
             dialog: var("BOOKMARK_DIALOG"),
-            prefix: var("BOOKMARK_PREFIX").and_then(|p| match p.as_str() {
-                "K" => Some(crate::keys::Prefix::K),
-                "Q" => Some(crate::keys::Prefix::Q),
-                "O" => Some(crate::keys::Prefix::O),
-                _ => None,
-            }),
+            prefix: var("BOOKMARK_PREFIX").and_then(|p| crate::keys::Seq::parse(&format!("ctrl+{p}")).ok()).map(|s| s.first),
             settled: 0,
             requested: false,
         })

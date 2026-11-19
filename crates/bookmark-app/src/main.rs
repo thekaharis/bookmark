@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 mod devshot;
 mod fill;
 mod finder;
+mod fonts;
 mod fuzzy;
 mod icons;
 mod keys;
 mod markup;
+mod prefs;
 mod recent;
 mod tabs;
 mod theme;
@@ -21,9 +24,14 @@ fn main() -> eframe::Result {
     // Every command-line argument opens as a tab.
     let initial: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
 
+    // BOOKMARK_SIZE=WxH overrides the window size (used with BOOKMARK_SHOT, see devshot.rs).
+    let size = std::env::var("BOOKMARK_SIZE")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])))
+        .unwrap_or([1280.0, 820.0]);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Bookmark")
-        .with_inner_size([1280.0, 820.0])
+        .with_inner_size(size)
         .with_min_inner_size([560.0, 400.0])
         .with_drag_and_drop(true);
     // Shown in the Dock when run outside the .app bundle (the bundle uses Bookmark.icns).

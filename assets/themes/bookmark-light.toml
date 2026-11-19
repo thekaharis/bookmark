@@ -1,0 +1,23 @@
+# Bookmark's own light theme. Copy this file into your themes folder to start a theme of your own.
+# Colours are "#rrggbb" or "#rrggbbaa". Any colour left out is derived from background, text and accent.
+name = "Bookmark Light"
+appearance = "light"
+
+[colors]
+background = "#ecebe8"
+surface = "#f8f7f5"
+canvas = "#f2f1ee"
+border = "#e0deda"
+hover = "#ecebe7"
+selected = "#e4e3de"
+text = "#3b3a37"
+muted = "#85837e"
+faint = "#b3b1ab"
+accent = "#5d7c9c"
+accent_text = "#fafaf8"
+danger = "#b55d55"
+shadow = "#0000001c"
+scrim = "#0000002e"
+paper = "#ffffff"
+recolor_paper = "#f6f1e6"
+recolor_ink = "#3b3a37"

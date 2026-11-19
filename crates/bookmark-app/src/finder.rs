@@ -373,7 +373,7 @@ impl Finder {
                 }
                 let sel = n == self.selected;
                 if sel {
-                    ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), 8, p.selected);
+                    ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), p.r(8), p.selected);
                 }
                 let missing = self.missing.contains(&it.path);
                 let icon = icons::square(pos2(rect.min.x + 20.0, rect.center().y), 16.0);
@@ -405,7 +405,7 @@ impl Finder {
                 ui.painter().with_clip_rect(clip).galley(pos2(x, rect.center().y + 9.0 - dir.size().y / 2.0), dir, p.faint);
                 if let Some(label) = quick {
                     let cap = Rect::from_min_size(pos2(name_end + 8.0, name_y - 8.0), vec2(26.0, 16.0));
-                    ui.painter().rect(cap, 4, if sel { p.pane } else { p.hover }, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    ui.painter().rect(cap, p.r(4), if sel { p.pane } else { p.hover }, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                     ui.painter().text(cap.center(), Align2::CENTER_CENTER, label, theme::mono(10.0), if sel { p.muted } else { p.faint });
                 }
 

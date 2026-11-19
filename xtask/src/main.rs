@@ -1,7 +1,7 @@
 //! Build helpers for Bookmark.
 //!
 //! ```text
-//! cargo xtask icons    # render assets/brand/icon-light.svg → Bookmark.icns + icon-256.png
+//! cargo xtask icons    # render assets/brand/icon-light*.svg → Bookmark.icns + icon-256.png
 //! cargo xtask bundle   # release build → target/release/Bookmark.app (macOS)
 //! ```
 
@@ -15,8 +15,13 @@ use resvg::{tiny_skia, usvg};
 const APP_NAME: &str = "Bookmark";
 const BUNDLE_ID: &str = "io.github.thekaharis.bookmark";
 const BIN: &str = "bookmark";
-/// The app logo. The other files in assets/brand are alternates.
+/// The app logo, drawn on a pixel grid by assets/brand/logo.py. The other files
+/// in assets/brand are alternates.
 const LOGO: &str = "assets/brand/icon-light.svg";
+/// Hand-tuned masters for small sizes: a 1024 pixel-art icon scaled down to
+/// 16–64 px turns to mush, so those sizes are drawn one icon pixel per cell
+/// (64 px is the 32 px master doubled).
+const LOGO_SMALL: [(u32, &str); 2] = [(16, "assets/brand/icon-light-16.svg"), (32, "assets/brand/icon-light-32.svg")];
 
 fn main() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
@@ -34,9 +39,16 @@ fn render_png(tree: &usvg::Tree, size: u32, out: &Path) -> Result<()> {
     pixmap.save_png(out).with_context(|| format!("writing {}", out.display()))
 }
 
+fn load_svg(root: &Path, rel: &str) -> Result<usvg::Tree> {
+    let svg = fs::read(root.join(rel)).with_context(|| format!("reading {rel}"))?;
+    Ok(usvg::Tree::from_data(&svg, &usvg::Options::default())?)
+}
+
 fn icons(root: &Path) -> Result<()> {
-    let svg = fs::read(root.join(LOGO)).with_context(|| format!("reading {LOGO}"))?;
-    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default())?;
+    let tree = load_svg(root, LOGO)?;
+    let small = LOGO_SMALL.iter().map(|&(px, rel)| Ok((px, load_svg(root, rel)?))).collect::<Result<Vec<_>>>()?;
+    // The master to render `size` px from: a small one drawn at that size or at half of it.
+    let source = |size: u32| small.iter().rev().find(|(px, _)| size == *px || size == px * 2).map_or(&tree, |(_, t)| t);
 
     // macOS iconset: every size at 1x and 2x.
     let iconset = root.join("target/icons/Bookmark.iconset");
@@ -45,8 +57,8 @@ fn icons(root: &Path) -> Result<()> {
     }
     fs::create_dir_all(&iconset)?;
     for base in [16u32, 32, 128, 256, 512] {
-        render_png(&tree, base, &iconset.join(format!("icon_{base}x{base}.png")))?;
-        render_png(&tree, base * 2, &iconset.join(format!("icon_{base}x{base}@2x.png")))?;
+        render_png(source(base), base, &iconset.join(format!("icon_{base}x{base}.png")))?;
+        render_png(source(base * 2), base * 2, &iconset.join(format!("icon_{base}x{base}@2x.png")))?;
     }
 
     let icns = root.join("assets/brand/Bookmark.icns");

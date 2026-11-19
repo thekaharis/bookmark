@@ -64,6 +64,8 @@ pub struct Doc {
     /// Edited since opening or the last save. (MuPDF's own flag stays set after
     /// an incremental save, so it's tracked here.)
     pub(crate) dirty: bool,
+    /// Recorded as the author of new annotations.
+    pub(crate) author: Option<String>,
 }
 
 impl Doc {
@@ -75,7 +77,7 @@ impl Doc {
         // Record edits so they can be undone.
         // SAFETY: valid document on this thread; enabling the journal only allocates.
         unsafe { mupdf_sys::pdf_enable_journal(crate::ffi::context(), crate::ffi::pdf(&inner)) };
-        Ok(Self { inner, path: path.to_path_buf(), file_size, stext: RefCell::new(None), dirty: false })
+        Ok(Self { inner, path: path.to_path_buf(), file_size, stext: RefCell::new(None), dirty: false, author: None })
     }
 
     pub fn page_count(&self) -> Result<usize> {

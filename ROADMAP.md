@@ -58,8 +58,9 @@ crates/
 - Lazy page sizes for huge files: read `/MediaBox` from the page tree instead of loading each page (424 ms → ~50 ms).
 - Text selection + copy, search (`Page::search`) with hit highlighting, clickable links.
 - Password-protected PDFs (prompt, then `authenticate`).
-- Remember last position/zoom per file; recent files.
-- Dark mode page inversion (optional).
+- [x] Remember last position per file; recent files.
+- [x] Dark mode page recolouring (lightness inverted, hue kept, mapped to the theme's paper and ink).
+- [x] Fit page zoom; adjustable page gap.
 
 ### M3: Annotate: highlight and draw (in progress)
 - [x] Markup tab with tool modes **Select · Highlight · Pen · Eraser** (keys `V`, `H`, `P`, `E`), colours, pen widths, annotation list
@@ -82,6 +83,13 @@ crates/
 - Tab order between fields, a reset-form command, and an optional "flatten on save" (`bake`).
 - JavaScript (calculations/validation) stays **off** by default; behind a feature flag if ever needed.
 
+### Settings and theming ✅
+- [x] Plain TOML config (`settings.toml`, `keys.toml`, `themes/*.toml`), written comment-preserving with `toml_edit`, watched for hand edits, errors reported without losing the last good config
+- [x] Themes: light/dark files with derived colours (three colours make a theme), six built-ins, editor with colour picker, duplicate/delete
+- [x] Fonts by family (fontdb scan in the background, resolved families cached), text size, roundness, accent override, reduced motion
+- [x] Rebindable keymap: one command table, chords and prefix sequences, custom prefixes, conflict detection, recording in Preferences
+- [x] Preferences window; default zoom, page gap, line scroll, startup panes, markup defaults and author name, session restore, recent-file limit
+
 ### M5: Signature (image placement)
 - Load PNG/JPEG (transparency preserved). Keep a small signature library in the config directory.
 - Place mode: ghost preview follows the cursor, then click and drag to size (aspect ratio locked).
@@ -94,6 +102,6 @@ crates/
 - Upstream a store-limit API to `mupdf-rs` and drop the `transmute` in `bookmark-core/src/cache.rs`.
 
 ## Principles
-1. **Nothing runs unless something changed.** No polling, no idle animation.
+1. **Nothing runs unless something changed.** No polling, no idle animation. (One exception: the config watcher `stat`s a handful of files once a second on its own thread; it never wakes the UI unless a file changed.)
 2. **Memory follows the viewport.** Any cache must be bounded and justified by a `bm bench` number.
 3. **Feature additions must pay rent.** If it's not in the six features above, it doesn't ship by default.

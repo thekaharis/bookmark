@@ -1,0 +1,12 @@
+# Warm and low-glare, for long reading. Pages take on a faint cream tint.
+name = "Paper"
+appearance = "light"
+
+[colors]
+background = "#e8e2d4"
+text = "#4a4235"
+accent = "#9a6b45"
+danger = "#b0584c"
+paper = "#f8f1e2"
+recolor_paper = "#f3ead8"
+recolor_ink = "#3d342a"

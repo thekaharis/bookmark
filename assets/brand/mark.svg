@@ -1,13 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <title>Bookmark</title>
-  <!-- One-colour mark (favicons, menu bar, README): a page with the ribbon
-       set off by a knocked-out gap. Inherits currentColor. -->
-  <defs>
-    <mask id="cut">
-      <rect width="64" height="64" fill="#fff"/>
-      <path d="M30 6H42V31L36 26.5L30 31Z" fill="#000" stroke="#000" stroke-width="6" stroke-linejoin="round"/>
-    </mask>
-  </defs>
-  <rect x="12" y="11" width="40" height="48" rx="5" fill="currentColor" mask="url(#cut)"/>
-  <path d="M30 6.5Q30 5 31.5 5H40.5Q42 5 42 6.5V31L36 26.5L30 31Z" fill="currentColor"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24" shape-rendering="crispEdges" color="#161616"><title>Bookmark</title><path fill="currentColor" d="M5 2h7v1h-7zM5 3h7v1h-7zM13 3h1v1h-1zM5 4h7v1h-7zM14 4h1v1h-1zM5 5h7v1h-7zM13 5h1v1h-1zM15 5h1v1h-1zM5 6h7v1h-7zM14 6h1v1h-1zM16 6h1v1h-1zM5 7h7v1h-7zM13 7h1v1h-1zM15 7h1v1h-1zM17 7h1v1h-1zM5 8h7v1h-7zM14 8h1v1h-1zM16 8h1v1h-1zM18 8h1v1h-1zM5 9h7v1h-7zM5 10h15v1h-15zM5 11h15v1h-15zM5 12h15v1h-15zM5 13h15v1h-15zM5 14h15v1h-15zM5 15h15v1h-15zM5 16h15v1h-15zM5 17h15v1h-15zM5 18h15v1h-15zM5 19h15v1h-15zM5 20h15v1h-15zM5 21h15v1h-15z"/></svg>

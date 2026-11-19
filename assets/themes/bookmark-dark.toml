@@ -1,0 +1,23 @@
+# Bookmark's own dark theme. Copy this file into your themes folder to start a theme of your own.
+# Colours are "#rrggbb" or "#rrggbbaa". Any colour left out is derived from background, text and accent.
+name = "Bookmark Dark"
+appearance = "dark"
+
+[colors]
+background = "#131314"
+surface = "#1b1b1c"
+canvas = "#181819"
+border = "#272729"
+hover = "#252527"
+selected = "#2b2b2e"
+text = "#d6d6d3"
+muted = "#8a8a87"
+faint = "#5a5a58"
+accent = "#8fabc7"
+accent_text = "#13161a"
+danger = "#d88c84"
+shadow = "#0000006e"
+scrim = "#0000003a"
+paper = "#e6e5e2"
+recolor_paper = "#1f1f20"
+recolor_ink = "#ccccc8"

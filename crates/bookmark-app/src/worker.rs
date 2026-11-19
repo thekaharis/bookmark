@@ -31,6 +31,8 @@ pub struct Job {
     pub page: usize,
     /// Device pixels per PDF point.
     pub scale: f32,
+    /// Recolour to these paper and ink colours (see [`recolor`]).
+    pub recolor: Option<[[u8; 3]; 2]>,
 }
 
 pub enum Edit {
@@ -86,6 +88,8 @@ struct Inbox {
     /// Only the latest matters while dragging.
     select: Option<SelectRequest>,
     jobs: Vec<Job>,
+    /// Recorded as the author of new annotations.
+    author: String,
     quit: bool,
 }
 
@@ -142,6 +146,10 @@ impl Worker {
         self.with_inbox(|i| i.edits.push((doc, edit)));
     }
 
+    pub fn set_author(&self, author: &str) {
+        self.with_inbox(|i| i.author = author.to_owned());
+    }
+
     pub fn select(&self, request: SelectRequest) {
         self.with_inbox(|i| i.select = Some(request));
     }
@@ -168,7 +176,8 @@ impl Drop for Worker {
 
 enum Task {
     Close(Vec<DocId>),
-    Edit(DocId, Edit),
+    /// With the author for new annotations.
+    Edit(DocId, Edit, String),
     Select(SelectRequest),
     Open(DocId, PathBuf),
     Render(Job),
@@ -199,7 +208,7 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
                 Task::Close(std::mem::take(&mut g.close))
             } else if !g.edits.is_empty() {
                 let (d, e) = g.edits.remove(0);
-                Task::Edit(d, e)
+                Task::Edit(d, e, g.author.clone())
             } else if let Some(s) = g.select.take() {
                 Task::Select(s)
             } else if !g.open.is_empty() {
@@ -217,8 +226,11 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
                 }
                 continue;
             }
-            Task::Edit(id, edit) => match docs.get_mut(&id) {
-                Some(open) => apply(id, open, edit),
+            Task::Edit(id, edit, author) => match docs.get_mut(&id) {
+                Some(open) => {
+                    open.doc.set_author(Some(author));
+                    apply(id, open, edit)
+                }
                 None => continue,
             },
             Task::Select(s) => {
@@ -238,7 +250,10 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             Task::Render(job) => {
                 let Some(open) = docs.get(&job.doc) else { continue };
                 match open.doc.render(job.page, job.scale) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        if let Some([paper, ink]) = job.recolor {
+                            recolor(&mut r.rgba, paper, ink);
+                        }
                         let size = [r.width as usize, r.height as usize];
                         vec![Event::Rendered { job, image: egui::ColorImage::from_rgba_premultiplied(size, &r.rgba) }]
                     }
@@ -300,6 +315,25 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
     events
 }
 
+/// Recolour a page for reading in the dark: lightness is inverted with hue
+/// and saturation kept (black text turns light, a red heading stays red),
+/// then white maps to `paper` and black to `ink`. Pages are opaque, so
+/// alpha is left alone.
+pub fn recolor(rgba: &mut [u8], paper: [u8; 3], ink: [u8; 3]) {
+    // Per channel: out = paper + (ink - paper) · v / 255, as a lookup table.
+    let lut: [[u8; 256]; 3] = std::array::from_fn(|c| {
+        std::array::from_fn(|v| (paper[c] as i32 + (ink[c] as i32 - paper[c] as i32) * v as i32 / 255) as u8)
+    });
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        // HSL lightness inversion: shift every channel by 255 - (max + min).
+        let shift = 255 - (r.max(g).max(b) as i32 + r.min(g).min(b) as i32);
+        px[0] = lut[0][(r as i32 + shift) as usize];
+        px[1] = lut[1][(g as i32 + shift) as usize];
+        px[2] = lut[2][(b as i32 + shift) as usize];
+    }
+}
+
 fn edit_state(doc: &Doc) -> EditState {
     EditState { dirty: doc.is_dirty(), can_undo: doc.can_undo(), can_redo: doc.can_redo() }
 }
@@ -315,6 +349,17 @@ fn load(path: &PathBuf) -> anyhow::Result<(Doc, PageInfo, Vec<OutlineItem>, Meta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recolor_maps_paper_and_ink_and_keeps_hue() {
+        let (paper, ink) = ([0x1f, 0x1f, 0x20], [0xcc, 0xcc, 0xc8]);
+        let mut px = vec![255, 255, 255, 255, 0, 0, 0, 255, 200, 30, 30, 255];
+        recolor(&mut px, paper, ink);
+        assert_eq!(&px[0..3], &paper, "white paper becomes the theme's paper");
+        assert_eq!(&px[4..7], &ink, "black ink becomes the theme's ink");
+        let (r, g, b) = (px[8], px[9], px[10]);
+        assert!(r > g && r > b, "red stays red: {r} {g} {b}");
+    }
     use std::time::Duration;
 
     /// One-page PDF with a line of text 92 pt from the top (see bookmark-core's markup tests).

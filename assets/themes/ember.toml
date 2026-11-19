@@ -1,0 +1,12 @@
+# Warm dark browns, with a copper accent. Easy on the eyes at night.
+name = "Ember"
+appearance = "dark"
+
+[colors]
+background = "#161311"
+text = "#ddd4c8"
+accent = "#d19a6c"
+danger = "#e08f7e"
+paper = "#e8e0d4"
+recolor_paper = "#211c18"
+recolor_ink = "#d6ccbe"

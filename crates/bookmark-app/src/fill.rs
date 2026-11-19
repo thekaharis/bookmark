@@ -23,7 +23,6 @@ use crate::worker::{DocId, Edit};
 /// Space between the field and the spotlight box, the same on all four sides.
 const PAD: f32 = 5.0;
 /// Corner radius of the spotlight box (and its cut-out in the dimmed page).
-const RADIUS: f32 = RADIUS_CTRL as f32 + 1.0;
 /// Box glide between fields, and the dim fading in or out. Quick, but not instant.
 const GLIDE_SECS: f64 = 0.14;
 const DIM_SECS: f32 = 0.12;
@@ -306,7 +305,7 @@ impl Fill {
         {
             // Only the pages darken; the canvas around them stays as it is.
             let page_rects: Vec<Rect> = pages.iter().map(|g| g.rect.intersect(area)).collect();
-            ui.painter().add(scrim(&page_rects, hole, p.scrim.gamma_multiply(dim)));
+            ui.painter().add(scrim(&page_rects, hole, p.r(RADIUS_CTRL + 1) as f32, p.scrim.gamma_multiply(dim)));
         }
         self.drawn = boxed.map(|(f, _, r)| (r, f.id)).or(if dim > 0.0 { self.drawn } else { None });
         self.list_rect = None;
@@ -321,9 +320,9 @@ impl Fill {
             .interactable(text)
             .show(&ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(r.size(), Sense::hover());
-                ui.painter().add(glow.as_shape(rect, RADIUS));
+                ui.painter().add(glow.as_shape(rect, p.r(RADIUS_CTRL + 1)));
                 let fill = if text { p.page_tint } else { Color32::TRANSPARENT };
-                ui.painter().rect(rect, RADIUS, fill, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                ui.painter().rect(rect, p.r(RADIUS_CTRL + 1), fill, Stroke::new(1.5, p.accent), StrokeKind::Inside);
                 if let Some(e) = &mut self.editing {
                     // Inside the box exactly where the field is (PAD on every side), minus the
                     // 2 pt the PDF itself leaves before text, so typed text lines up with printed text.
@@ -373,7 +372,7 @@ impl Fill {
                         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::CLICK);
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                         let bg = if *opt == f.value { p.selected } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
-                        ui.painter().rect_filled(row, RADIUS_CTRL, bg);
+                        ui.painter().rect_filled(row, p.r(RADIUS_CTRL), bg);
                         ui.painter().text(row.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, opt, theme::mono(12.0), p.text);
                         if resp.clicked() {
                             picked = Some(opt.clone());
@@ -409,7 +408,7 @@ fn toggle(f: &Field, doc: DocId, out: &mut Vec<Request>) {
 
 /// A translucent layer over `pages` with a rounded hole for `hole`: on each page, the four
 /// bands around the hole, plus a fan in each corner between the square and the rounded corner.
-fn scrim(pages: &[Rect], hole: Rect, color: Color32) -> Mesh {
+fn scrim(pages: &[Rect], hole: Rect, radius: f32, color: Color32) -> Mesh {
     let mut mesh = Mesh::default();
     for &page in pages {
         let bands = [
@@ -422,7 +421,7 @@ fn scrim(pages: &[Rect], hole: Rect, color: Color32) -> Mesh {
             mesh.add_colored_rect(band, color);
         }
     }
-    let r = RADIUS.min(hole.width() / 2.0).min(hole.height() / 2.0);
+    let r = radius.min(hole.width() / 2.0).min(hole.height() / 2.0);
     let corners = [
         (hole.left_top(), pos2(hole.min.x + r, hole.min.y + r), std::f32::consts::PI),
         (hole.right_top(), pos2(hole.max.x - r, hole.min.y + r), 1.5 * std::f32::consts::PI),

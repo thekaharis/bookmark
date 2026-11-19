@@ -107,7 +107,7 @@ pub enum SidebarAction {
     Edit(Edit),
 }
 
-fn color32([r, g, b]: [f32; 3]) -> Color32 {
+pub fn color32([r, g, b]: [f32; 3]) -> Color32 {
     Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
 }
 
@@ -325,16 +325,22 @@ impl Markup {
         let mut action = None;
 
         // Tools: four tiles, icon over label.
-        let tools = [(Tool::Select, Icon::Pointer, "Select", "V"), (Tool::Highlight, Icon::Marker, "Highlight", "H"), (Tool::Pen, Icon::Pen, "Draw", "P"), (Tool::Eraser, Icon::Eraser, "Erase", "E")];
+        use crate::keys::{Cmd, hint};
+        let tools = [
+            (Tool::Select, Icon::Pointer, "Select", Cmd::ToolSelect),
+            (Tool::Highlight, Icon::Marker, "Highlight", Cmd::ToolHighlight),
+            (Tool::Pen, Icon::Pen, "Draw", Cmd::ToolPen),
+            (Tool::Eraser, Icon::Eraser, "Erase", Cmd::ToolEraser),
+        ];
         let w = (ui.available_width() - 3.0 * 4.0) / 4.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (tool, icon, label, key) in tools {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::CLICK);
-                let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{label}  {key}"));
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{label}  {}", hint(key)));
                 let on = self.tool == tool;
                 let bg = if on { p.selected } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
-                ui.painter().rect(rect, RADIUS_CTRL + 2, bg, Stroke::new(1.0, if on { p.border } else { Color32::TRANSPARENT }), StrokeKind::Inside);
+                ui.painter().rect(rect, p.r(RADIUS_CTRL + 2), bg, Stroke::new(1.0, if on { p.border } else { Color32::TRANSPARENT }), StrokeKind::Inside);
                 let fg = if on || resp.hovered() { p.text } else { p.muted };
                 icons::paint(ui.painter(), icon, icons::square(rect.center() - vec2(0.0, 8.0), 17.0), fg);
                 let font = if on { theme::medium(11.0) } else { theme::mono(11.0) };
@@ -373,7 +379,7 @@ impl Markup {
                         let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::CLICK);
                         let resp = resp.on_hover_text(format!("{wpt} pt")).on_hover_cursor(CursorIcon::PointingHand);
                         if self.width == i {
-                            ui.painter().rect_filled(rect, RADIUS_CTRL, p.selected);
+                            ui.painter().rect_filled(rect, p.r(RADIUS_CTRL), p.selected);
                         }
                         ui.painter().circle_filled(rect.center(), 1.5 + i as f32 * 1.8, p.text);
                         if resp.clicked() {
@@ -395,7 +401,7 @@ impl Markup {
 
         // Save and undo: one strip, every control 26 px tall, all text 12 pt.
         let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-        ui.painter().rect(strip, RADIUS_CTRL + 2, p.canvas, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        ui.painter().rect(strip, p.r(RADIUS_CTRL + 2), p.canvas, Stroke::new(1.0, p.border), StrokeKind::Inside);
         let inner = strip.shrink2(vec2(4.0, 4.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -440,7 +446,7 @@ impl Markup {
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 let selected = self.selected == Some((doc, a.id));
                 let bg = if selected { p.selected } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
-                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), RADIUS_CTRL, bg);
+                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), p.r(RADIUS_CTRL), bg);
                 if resp.hovered() {
                     self.list_hover = Some(a.id);
                 }

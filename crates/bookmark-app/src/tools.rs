@@ -65,7 +65,7 @@ fn well(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.canvas)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(p.r(8)))
         .inner_margin(Margin::same(4))
 }
 
@@ -91,7 +91,7 @@ impl MergeDialog {
                         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
                         let hovered = resp.contains_pointer();
                         if hovered {
-                            ui.painter().rect_filled(row, 6, p.hover);
+                            ui.painter().rect_filled(row, p.r(6), p.hover);
                         }
                         let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
                         ui.label(RichText::new(format!("{:>2}", i + 1)).color(p.faint));
@@ -199,7 +199,7 @@ impl SplitDialog {
                             };
                             Frame::new()
                                 .fill(p.hover)
-                                .corner_radius(CornerRadius::same(6))
+                                .corner_radius(CornerRadius::same(p.r(6)))
                                 .inner_margin(Margin::symmetric(8, 3))
                                 .show(ui, |ui| ui.label(RichText::new(label).font(theme::mono(11.0)).color(p.text)));
                         }
