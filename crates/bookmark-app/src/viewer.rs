@@ -267,18 +267,21 @@ impl Viewer {
         // Fonts are only reloaded when the setting changes (it rebuilds the glyph atlas).
         if self.font.as_deref() != Some(a.font.as_str()) {
             let font = a.font.clone();
-            let (regular, medium) = if font.trim().is_empty() {
-                theme::default_fonts()
+            let (regular, medium, fallbacks) = if font.trim().is_empty() {
+                let (r, m) = theme::default_fonts();
+                (r, m, Vec::new()) // SF Mono has the key symbols itself
             } else {
                 match crate::fonts::resolve(&font, crate::recent::data_dir().as_deref()) {
-                    Ok((r, m)) => (Some(r), m),
+                    // Another font may lack ⌘ and friends: SF Mono and Apple Symbols stand in.
+                    Ok((r, m)) => (Some(r), m, theme::symbol_fallbacks()),
                     Err(e) => {
                         self.toast(ctx, format!("Error: font: {e}"));
-                        theme::default_fonts()
+                        let (r, m) = theme::default_fonts();
+                        (r, m, Vec::new())
                     }
                 }
             };
-            theme::set_fonts(ctx, regular, medium);
+            theme::set_fonts(ctx, regular, medium, fallbacks);
             self.font = Some(font);
         }
 
@@ -472,8 +475,13 @@ impl Viewer {
     }
 
     /// The system file dialog (⌘O inside the finder).
+    /// The system file dialog, starting in the current document's folder.
     fn browse(&mut self) {
-        if let Some(paths) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
+        let mut dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf"]);
+        if let Some(dir) = self.tab().and_then(|t| t.path.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(paths) = dialog.pick_files() {
             self.open_paths(paths);
         }
     }
@@ -693,6 +701,7 @@ impl Viewer {
         match cmd {
             Cmd::Open => self.finder.show_scope(Scope::All, &self.recent, ctx),
             Cmd::Recent => self.finder.show_scope(Scope::Recent, &self.recent, ctx),
+            Cmd::Browse => self.browse(),
             Cmd::SaveCopy => self.save_copy(),
             Cmd::Save | Cmd::SaveClose | Cmd::Abandon | Cmd::CloseTab | Cmd::Undo | Cmd::Redo => {
                 let Some(tab) = self.tab() else { return };

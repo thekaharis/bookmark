@@ -53,6 +53,8 @@ pub enum Cmd {
     GotoMarker(u8),
     SetMarker(u8),
     Open,
+    /// The system's file dialog.
+    Browse,
     Recent,
     Save,
     SaveCopy,
@@ -196,6 +198,7 @@ pub static COMMANDS: &[CmdInfo] = &[
     c(C::GotoMarker(0), "go_to_marker", "Go to marker 0–9", G::Quick, &["ctrl+q digit"]),
     // --- ^K files & markers.
     c(C::Open, "open", "Find & open a PDF…", G::File, &["ctrl+k o", "cmd+o"]),
+    c(C::Browse, "browse", "Browse files…", G::File, &["ctrl+k l", "cmd+alt+o"]),
     c(C::Recent, "recent_files", "Recent files…", G::File, &["ctrl+k f", "cmd+shift+o"]),
     c(C::Save, "save", "Save", G::File, &["ctrl+k s", "cmd+s"]),
     c(C::SaveCopy, "save_copy", "Save a copy…", G::File, &["ctrl+k a", "cmd+shift+s"]),

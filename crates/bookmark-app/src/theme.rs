@@ -471,11 +471,19 @@ pub fn default_fonts() -> (Option<FontBytes>, Option<FontBytes>) {
     (regular, medium)
 }
 
+/// Fonts behind a custom font, for the glyphs it lacks: key symbols (⌘ ⌥ ⇧ ⌃ ↵),
+/// arrows and the like, which Bookmark's shortcut hints use everywhere. SF Mono
+/// (or Menlo) has most of them; Apple Symbols has the rest.
+pub fn symbol_fallbacks() -> Vec<FontBytes> {
+    let symbols = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf").ok().map(|b| (b, 0));
+    default_fonts().0.into_iter().chain(symbols).collect()
+}
+
 /// Use these fonts for all text. Without a medium weight, headings use the
-/// regular one.
-pub fn set_fonts(ctx: &egui::Context, regular: Option<FontBytes>, medium: Option<FontBytes>) {
+/// regular one. `fallbacks` fill in glyphs the regular font doesn't have.
+pub fn set_fonts(ctx: &egui::Context, regular: Option<FontBytes>, medium: Option<FontBytes>, fallbacks: Vec<FontBytes>) {
     let mut fonts = FontDefinitions::default();
-    let fallbacks = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    let fallbacks_egui = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     let mut add = |name: &str, f: Option<FontBytes>| {
         f.map(|(bytes, index)| {
             let mut data = FontData::from_owned(bytes);
@@ -486,8 +494,9 @@ pub fn set_fonts(ctx: &egui::Context, regular: Option<FontBytes>, medium: Option
     };
     let regular = add("ui-font", regular);
     let medium = add("ui-font-medium", medium);
+    let extra: Vec<String> = fallbacks.into_iter().enumerate().filter_map(|(i, f)| add(&format!("ui-fallback-{i}"), Some(f))).collect();
 
-    let mono: Vec<String> = regular.into_iter().chain(fallbacks).collect();
+    let mono: Vec<String> = regular.into_iter().chain(extra).chain(fallbacks_egui).collect();
     let med: Vec<String> = medium.into_iter().chain(mono.iter().cloned()).collect();
     // One family for everything: the proportional family points at the same fonts.
     fonts.families.insert(FontFamily::Monospace, mono.clone());

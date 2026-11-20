@@ -44,6 +44,7 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `^Q I` · `^Q T` · `^Q P` | go to page · find in contents · back to previous position |
 | `^K 0–9` · `^Q 0–9` | set marker · jump to marker (saved per file) |
 | `^K O` `^K F` `^K S` `^K A` | find & open any PDF · recent files · save · save a copy |
+| `^K L` (⌘⌥O) | browse for a file in the system's file dialog |
 | `^K D` `^K Q` `^K X` | save & close · close without saving · quit |
 | `^K C` (⌘C) | copy the selected text |
 | `V` `H` `P` `E` · `^U` / ⌘Z · ⌘⇧Z | select / highlight / draw / erase tool · undo · redo |
@@ -63,7 +64,7 @@ The usual macOS chords still work too (⌘O, ⌘W, ⌘⇧O, ⌘S, ⌘±, ⌘0, �
 
 **Filling in forms.** With the Select tool, fillable fields get a soft tint. Click a text field or dropdown (or press Tab) and it moves into a spotlight: the page dims slightly and the field sits in a box, where you type or pick. Tab and Shift+Tab glide the box to the next or previous field, scrolling it into view; Space toggles a checkbox or radio, Enter opens a dropdown, Enter in a one-line field keeps the text, and Esc or a click outside leaves. Checkboxes and radios also toggle with a plain click. Changes are undoable (`^U`) and saved into the PDF like annotations; the Info tab shows how much is filled in and can reset the form. Form JavaScript (calculations, validation) isn't run.
 
-**Finding files.** `^K O` (or ⌘O) opens a quick finder: type a few letters and fzy-style fuzzy matching ranks your PDFs, highlighting the matched letters (`qrep` finds **Q**uarterly **Rep**ort). Tab switches between *Recent* and *All PDFs* (every PDF in your home folder, found with Spotlight; other platforms scan Documents, Downloads and Desktop). Matches in the file name beat matches in folder names, and recent files win ties. ⌘1–⌘9 open the first nine results on screen directly (each row shows its key); plain digits stay part of your search. ⌘O inside the finder falls back to the system file dialog. The first time you search *All PDFs*, macOS asks whether Bookmark may access Documents, Downloads, Desktop and your cloud drives; until you allow it, Spotlight leaves those files out, and the finder names the places it can't search (click to open the right System Settings pane). macOS ties these permissions to the app's signature: set `BOOKMARK_SIGN_IDENTITY` to a stable code-signing identity when running `cargo xtask bundle` so rebuilds don't ask again.
+**Finding files.** `^K O` (or ⌘O) opens a quick finder: type a few letters and fzy-style fuzzy matching ranks your PDFs, highlighting the matched letters (`qrep` finds **Q**uarterly **Rep**ort). Tab switches between *Recent* and *All PDFs* (every PDF in your home folder, found with Spotlight; other platforms scan Documents, Downloads and Desktop). Matches in the file name beat matches in folder names, and recent files win ties. ⌘1–⌘9 open the first nine results on screen directly (each row shows its key); plain digits stay part of your search. For the system's file dialog, click **Browse…** in the finder or press ⌘O again (⌘O ⌘O); `^K L` or ⌘⌥O opens it straight away, starting in the current document's folder. The first time you search *All PDFs*, macOS asks whether Bookmark may access Documents, Downloads, Desktop and your cloud drives; until you allow it, Spotlight leaves those files out, and the finder names the places it can't search (click to open the right System Settings pane). macOS ties these permissions to the app's signature: set `BOOKMARK_SIGN_IDENTITY` to a stable code-signing identity when running `cargo xtask bundle` so rebuilds don't ask again.
 
 Bookmark remembers recently opened files, the page you were on, and your markers in `~/Library/Application Support/Bookmark/recent.tsv` (set `BOOKMARK_DATA_DIR` to use another folder). Reopening a file picks up where you left off.
 
@@ -86,7 +87,7 @@ Files are only written when you change something in Preferences, and writing kee
 
 A theme needs only a name, `appearance = "light"` or `"dark"`, and whatever colours you want to set: anything left out is derived from its background, text and accent, so three colours make a complete theme. The six built-in themes (Bookmark Light and Dark, Paper, Mist, Ink, Ember) live in [`assets/themes`](assets/themes) and make good starting points. *Recolour pages* turns white paper and black ink into the theme's paper and ink colours while keeping hues, so diagrams stay readable at night.
 
-The default font is SF Mono from macOS (falling back to Menlo, then the built-in Hack); any installed family or a font file can be chosen instead.
+The default font is SF Mono from macOS (falling back to Menlo, then the built-in Hack); any installed family or a font file can be chosen instead. Symbols a chosen font lacks, such as ⌘ ⌥ ⇧ in the shortcut hints, come from SF Mono and Apple Symbols.
 
 See [ROADMAP.md](ROADMAP.md) for architecture, measurements and plans.
 

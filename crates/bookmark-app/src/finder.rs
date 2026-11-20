@@ -20,7 +20,7 @@ use eframe::egui::{
 
 use crate::fuzzy::Query;
 use crate::icons::{self, Icon};
-use crate::keys::key_cap;
+use crate::keys::{Cmd, key_cap};
 use crate::recent::{RecentStore, ago, now, tilde};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, backdrop, icon_button, modal_frame};
@@ -251,11 +251,12 @@ impl Finder {
                 }
             }
             toggle_scope = i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::SHIFT, Key::Tab);
-            if i.consume_key(Modifiers::COMMAND, Key::O) {
-                action = Some(FinderAction::Browse);
-            }
             close |= i.consume_key(Modifiers::NONE, Key::Escape);
         });
+        // The open shortcut again (⌘O ⌘O), or the browse one, goes to the system's file dialog.
+        if crate::keys::take(ctx, Cmd::Open) || crate::keys::take(ctx, Cmd::Browse) {
+            action = Some(FinderAction::Browse);
+        }
         if toggle_scope {
             let next = if self.scope == Some(Scope::All) { Scope::Recent } else { Scope::All };
             self.set_scope(next, store, ctx);
@@ -265,7 +266,9 @@ impl Finder {
         let modal = egui::Modal::new(Id::unique("finder")).frame(modal_frame(&p, 10)).backdrop_color(backdrop(&p));
         let resp = modal.show(ctx, |ui| {
             ui.set_width(640.0);
-            self.header(ui, &p, store, &mut close);
+            if self.header(ui, &p, store, &mut close) {
+                action = Some(FinderAction::Browse);
+            }
             ui.add_space(4.0);
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
             ui.add_space(6.0);
@@ -287,7 +290,9 @@ impl Finder {
         action
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, p: &Palette, store: &RecentStore, close: &mut bool) {
+    /// Returns true when "Browse…" was clicked.
+    fn header(&mut self, ui: &mut egui::Ui, p: &Palette, store: &RecentStore, close: &mut bool) -> bool {
+        let mut browse = false;
         Frame::new().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::left_to_right(Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
@@ -302,7 +307,7 @@ impl Finder {
                         .align(egui::Align2::LEFT_CENTER)
                         // Claim Tab, so egui doesn't move focus away (we use Tab to switch scope).
                         .lock_focus(true)
-                        .desired_width(ui.available_width() - 210.0),
+                        .desired_width(ui.available_width() - 300.0),
                 );
                 // The search box is the only text input here: it always keeps the keyboard,
                 // whatever was clicked or pressed, so you can type at any moment.
@@ -321,9 +326,13 @@ impl Finder {
                     if Some(scope) != self.scope {
                         self.set_scope(scope, store, ui.ctx());
                     }
+                    ui.add_space(2.0);
+                    let tip = format!("Pick a file in the system's file browser  {}", browse_keys());
+                    browse = widgets::small_button(ui, "Browse…", false).on_hover_text(tip).clicked();
                 });
             });
         });
+        browse
     }
 
     fn list(&mut self, ui: &mut egui::Ui, p: &Palette, store: &RecentStore, open_now: &[&Path]) -> Option<FinderAction> {
@@ -437,8 +446,9 @@ impl Finder {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(6.0);
-            let hints: &[(&str, &str)] = &[("↑↓", "select"), ("↵", "open"), ("⌘1–9", "quick open"), ("tab", "recent / all"), ("⌘O", "browse")];
-            for (k, what) in hints {
+            let browse = crate::keys::quick(Cmd::Open).or_else(|| crate::keys::quick(Cmd::Browse)).unwrap_or_default();
+            let hints: &[(&str, &str)] = &[("↑↓", "select"), ("↵", "open"), ("⌘1–9", "quick open"), ("tab", "recent / all"), (&browse, "browse")];
+            for (k, what) in hints.iter().filter(|(k, _)| !k.is_empty()) {
                 key_cap(ui, p, k);
                 ui.label(RichText::new(*what).font(theme::mono(11.0)).color(p.faint));
                 ui.add_space(4.0);
@@ -659,6 +669,13 @@ fn walk(roots: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// The shortcuts that browse from inside the finder: the open shortcut again, or browse's own.
+fn browse_keys() -> String {
+    let map = crate::keys::keymap();
+    let open = map.seqs(Cmd::Open).iter().chain(map.seqs(Cmd::Browse)).filter(|s| s.then.is_none());
+    open.map(|s| s.label()).collect::<Vec<_>>().join("  ·  ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +793,12 @@ mod tests {
             Some(FinderAction::Open(p)) => assert_eq!(p, PathBuf::from("/x/beta.pdf")),
             _ => panic!("⌘2 opens the second row"),
         }
+
+        // The open shortcut again hands over to the system's file browser.
+        finder.show_scope(Scope::Recent, &store, &ctx);
+        frame(&mut finder, vec![]);
+        assert!(matches!(frame(&mut finder, cmd(Key::O)), Some(FinderAction::Browse)), "⌘O ⌘O browses");
+        assert!(!finder.open);
     }
 
     /// Runs the real Spotlight query. Prints only a count and a time.
