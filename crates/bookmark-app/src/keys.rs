@@ -45,6 +45,10 @@ pub enum Cmd {
     NextChapter,
     GotoPage,
     FindContents,
+    Find,
+    FindNext,
+    FindPrev,
+    Copy,
     Back,
     GotoMarker(u8),
     SetMarker(u8),
@@ -184,7 +188,10 @@ pub static COMMANDS: &[CmdInfo] = &[
     c(C::PrevChapter, "previous_chapter", "Previous chapter", G::Quick, &["ctrl+q s"]),
     c(C::NextChapter, "next_chapter", "Next chapter", G::Quick, &["ctrl+q d"]),
     c(C::GotoPage, "go_to_page", "Go to page…", G::Quick, &["ctrl+q i"]),
-    c(C::FindContents, "find_in_contents", "Find in contents…", G::Quick, &["ctrl+q f"]),
+    c(C::Find, "find", "Search the text…", G::Quick, &["ctrl+q f", "cmd+f"]),
+    c(C::FindNext, "find_next", "Next match", G::Quick, &["ctrl+l", "cmd+g"]),
+    c(C::FindPrev, "find_previous", "Previous match", G::Quick, &["cmd+shift+g"]),
+    c(C::FindContents, "find_in_contents", "Find in contents…", G::Quick, &["ctrl+q t"]),
     c(C::Back, "back", "Back to previous position", G::Quick, &["ctrl+q p", "cmd+["]),
     c(C::GotoMarker(0), "go_to_marker", "Go to marker 0–9", G::Quick, &["ctrl+q digit"]),
     // --- ^K files & markers.
@@ -198,6 +205,7 @@ pub static COMMANDS: &[CmdInfo] = &[
     c(C::Split, "split", "Split pages (write out)…", G::File, &["ctrl+k w"]),
     c(C::Quit, "quit", "Quit Bookmark", G::File, &["ctrl+k x"]),
     c(C::SetMarker(0), "set_marker", "Set marker 0–9 here", G::File, &["ctrl+k digit"]),
+    c(C::Copy, "copy", "Copy selected text", G::File, &["ctrl+k c", "cmd+c"]),
     c(C::CloseTab, "close", "Close document", G::File, &["cmd+w"]),
     // --- Tabs.
     c(C::NextTab, "next_tab", "Next tab", G::Tabs, &["ctrl+n", "ctrl+tab", "cmd+shift+]"]),
@@ -687,7 +695,12 @@ impl Keys {
             let now = i.time;
             let mut handled = vec![false; i.events.len()];
             for (n, ev) in i.events.iter().enumerate() {
-                let Event::Key { key, physical_key, pressed: true, repeat, modifiers } = *ev else { continue };
+                let (key, physical_key, repeat, modifiers) = match *ev {
+                    Event::Key { key, physical_key, pressed: true, repeat, modifiers } => (key, physical_key, repeat, modifiers),
+                    // The platform turns ⌘C into a Copy event; outside text boxes it's the ⌘C chord.
+                    Event::Copy if !typing && self.pending.is_none() => (Key::C, None, false, Modifiers::COMMAND),
+                    _ => continue,
+                };
                 let keys = [Some(key), physical_key];
                 let is = |k: Key| keys.contains(&Some(k));
 

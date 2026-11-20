@@ -11,6 +11,7 @@ mod keys;
 mod markup;
 mod prefs;
 mod recent;
+mod search;
 mod tabs;
 mod theme;
 mod tools;

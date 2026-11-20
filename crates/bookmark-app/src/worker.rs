@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bookmark_core::{Annot, Doc, Field, Metadata, OutlineItem, PageInfo, Point, Quad};
+use bookmark_core::{Annot, Doc, Field, Hit, Metadata, OutlineItem, PageInfo, Point, Quad, Snap, TextSelection};
 use eframe::egui;
 
 /// Identifies an open document. Assigned by the UI, one per tab.
@@ -65,19 +65,32 @@ pub enum Event {
     RenderFailed { job: Job, error: String },
     /// A page changed: its annotations and form fields now, and its pixels are stale.
     PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field> },
-    /// Text under a highlight drag.
-    Selection { doc: DocId, page: usize, quads: Vec<Quad> },
+    /// Text between two points (for a highlight drag or a text selection), echoing the request.
+    Selection { request: SelectRequest, selection: TextSelection },
+    /// Search matches on some pages. `searched`: pages done so far; `done`: all of them.
+    SearchHits { doc: DocId, generation: u64, hits: Vec<(usize, Vec<Hit>)>, searched: usize, done: bool },
     Edited { doc: DocId, state: EditState },
     /// `copy`: where a copy was written, if this was "save a copy".
     Saved { doc: DocId, copy: Option<PathBuf>, result: Result<(), String> },
     EditFailed { error: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectRequest {
     pub doc: DocId,
-    pub page: usize,
-    pub from: Point,
-    pub to: Point,
+    /// (page, point in page space); the two may be on different pages, in either order.
+    pub from: (usize, Point),
+    pub to: (usize, Point),
+    pub snap: Snap,
+}
+
+/// A search in progress: the pages still to look at, nearest the reader first.
+struct Search {
+    doc: DocId,
+    generation: u64,
+    needle: String,
+    pages: std::collections::VecDeque<usize>,
+    total: usize,
 }
 
 #[derive(Default)]
@@ -88,6 +101,8 @@ struct Inbox {
     /// Only the latest matters while dragging.
     select: Option<SelectRequest>,
     jobs: Vec<Job>,
+    /// Runs page by page when there's nothing to render.
+    search: Option<Search>,
     /// Recorded as the author of new annotations.
     author: String,
     quit: bool,
@@ -95,7 +110,7 @@ struct Inbox {
 
 impl Inbox {
     fn idle(&self) -> bool {
-        self.open.is_empty() && self.close.is_empty() && self.edits.is_empty() && self.select.is_none() && self.jobs.is_empty()
+        self.open.is_empty() && self.close.is_empty() && self.edits.is_empty() && self.select.is_none() && self.jobs.is_empty() && self.search.is_none()
     }
 }
 
@@ -139,6 +154,9 @@ impl Worker {
             }
             i.jobs.retain(|j| j.doc != doc);
             i.edits.retain(|(d, _)| *d != doc);
+            if i.search.as_ref().is_some_and(|s| s.doc == doc) {
+                i.search = None;
+            }
         });
     }
 
@@ -148,6 +166,18 @@ impl Worker {
 
     pub fn set_author(&self, author: &str) {
         self.with_inbox(|i| i.author = author.to_owned());
+    }
+
+    /// Search `pages` pages of `doc` for `needle`, starting at page `from` and
+    /// wrapping around. Replaces any search in progress; results come back as
+    /// `SearchHits` tagged with `generation`.
+    pub fn search(&self, doc: DocId, generation: u64, needle: &str, from: usize, pages: usize) {
+        let order = (0..pages).map(|i| (from + i) % pages.max(1)).collect();
+        self.with_inbox(|i| i.search = Some(Search { doc, generation, needle: needle.to_owned(), pages: order, total: pages }));
+    }
+
+    pub fn stop_search(&self) {
+        self.with_inbox(|i| i.search = None);
     }
 
     pub fn select(&self, request: SelectRequest) {
@@ -181,6 +211,8 @@ enum Task {
     Select(SelectRequest),
     Open(DocId, PathBuf),
     Render(Job),
+    /// One page of a search; `searched` counts it.
+    Search { doc: DocId, generation: u64, needle: String, page: usize, searched: usize, total: usize },
 }
 
 /// An open document plus the pages each undo/redo step touched, so undoing
@@ -214,8 +246,16 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             } else if !g.open.is_empty() {
                 let (d, p) = g.open.remove(0);
                 Task::Open(d, p)
-            } else {
+            } else if !g.jobs.is_empty() {
                 Task::Render(g.jobs.remove(0))
+            } else {
+                let s = g.search.as_mut().unwrap();
+                let page = s.pages.pop_front().unwrap_or(0);
+                let task = Task::Search { doc: s.doc, generation: s.generation, needle: s.needle.clone(), page, searched: s.total - s.pages.len(), total: s.total };
+                if s.pages.is_empty() {
+                    g.search = None;
+                }
+                task
             }
         };
 
@@ -233,12 +273,23 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
                 }
                 None => continue,
             },
-            Task::Select(s) => {
-                let Some(open) = docs.get(&s.doc) else { continue };
-                match open.doc.select(s.page, s.from, s.to) {
-                    Ok((quads, _text)) => vec![Event::Selection { doc: s.doc, page: s.page, quads }],
+            Task::Select(request) => {
+                let Some(open) = docs.get(&request.doc) else { continue };
+                match open.doc.select_text(request.from, request.to, request.snap) {
+                    Ok(selection) => vec![Event::Selection { request, selection }],
                     Err(_) => continue, // e.g. a page without text: nothing to show
                 }
+            }
+            Task::Search { doc, generation, needle, page, searched, total } => {
+                let Some(open) = docs.get(&doc) else { continue };
+                let hits = open.doc.search_page(page, &needle).unwrap_or_default();
+                let done = searched == total;
+                // Report pages with matches at once; otherwise only progress, now and then.
+                if hits.is_empty() && !done && searched % 32 != 0 {
+                    continue;
+                }
+                let hits = if hits.is_empty() { Vec::new() } else { vec![(page, hits)] };
+                vec![Event::SearchHits { doc, generation, hits, searched, done }]
             }
             Task::Open(doc, path) => match load(&path) {
                 Ok((d, info, outline, meta)) => {
@@ -409,9 +460,18 @@ mod tests {
         assert!(info.annots.is_empty());
 
         // Dragging across the text: the worker answers with the quads to highlight.
-        w.select(SelectRequest { doc: 1, page: 0, from: (70.0, 85.0), to: (400.0, 85.0) });
-        let Event::Selection { quads, .. } = next(&w, |e| matches!(e, Event::Selection { .. })) else { unreachable!() };
+        w.select(SelectRequest { doc: 1, from: (0, (70.0, 85.0)), to: (0, (400.0, 85.0)), snap: Snap::Chars });
+        let Event::Selection { selection, .. } = next(&w, |e| matches!(e, Event::Selection { .. })) else { unreachable!() };
+        let quads = selection.pages[0].1.clone();
         assert!(!quads.is_empty());
+        assert_eq!(selection.text, "Highlight me please");
+
+        // Searching: a stale search is replaced, and the answer carries the new generation.
+        w.search(1, 1, "nothing here", 0, 1);
+        w.search(1, 2, "please", 0, 1);
+        let Event::SearchHits { generation, hits, done, .. } = next(&w, |e| matches!(e, Event::SearchHits { generation: 2, .. })) else { unreachable!() };
+        assert_eq!((generation, done), (2, true));
+        assert_eq!(hits.len(), 1, "one page with a match");
 
         w.edit(1, Edit::Highlight { page: 0, quads, color: [1.0, 0.86, 0.36] });
         let Event::PageChanged { annots, .. } = next(&w, |e| matches!(e, Event::PageChanged { .. })) else { unreachable!() };

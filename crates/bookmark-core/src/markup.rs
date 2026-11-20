@@ -117,18 +117,9 @@ impl Doc {
     /// Text selection from `a` to `b` in reading order: the quads to highlight
     /// and the selected text.
     pub fn select(&self, page: usize, a: Point, b: Point) -> Result<(Vec<Quad>, String)> {
-        let mut cache = self.stext.borrow_mut();
-        if cache.as_ref().is_none_or(|(p, _)| *p != page) {
-            let tp = self.inner.load_page(page as i32)?.to_text_page(TextPageFlags::empty())?;
-            *cache = Some((page, tp));
-        }
-        let (_, tp) = cache.as_mut().unwrap();
-        let empty = mupdf::Quad { ul: pt((0.0, 0.0)), ur: pt((0.0, 0.0)), ll: pt((0.0, 0.0)), lr: pt((0.0, 0.0)) };
-        let buf = vec![empty; 1024];
-        let n = tp.highlight_selection(pt(a), pt(b), &buf)?.max(0) as usize;
-        let quads: Vec<Quad> = buf[..n.min(buf.len())].iter().map(quad).collect();
-        let text = text_in(tp, &quads);
-        Ok((quads, text))
+        let sel = self.select_text((page, a), (page, b), crate::text::Snap::Chars)?;
+        let quads = sel.pages.into_iter().next().map(|(_, q)| q).unwrap_or_default();
+        Ok((quads, sel.text.split_whitespace().collect::<Vec<_>>().join(" ")))
     }
 
     /// Name recorded as the author of new highlights and drawings (`None` = none).
@@ -313,7 +304,7 @@ fn text_in(tp: &TextPage, quads: &[Quad]) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn bbox(q: &Quad) -> [f32; 4] {
+pub(crate) fn bbox(q: &Quad) -> [f32; 4] {
     let xs = q.map(|p| p.0);
     let ys = q.map(|p| p.1);
     let min = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min);
@@ -336,10 +327,10 @@ fn rgb(c: [f32; 3]) -> AnnotationColor {
     AnnotationColor::Rgb { red: c[0], green: c[1], blue: c[2] }
 }
 
-fn pt((x, y): Point) -> mupdf::Point {
+pub(crate) fn pt((x, y): Point) -> mupdf::Point {
     mupdf::Point { x, y }
 }
 
-fn quad(q: &mupdf::Quad) -> Quad {
+pub(crate) fn quad(q: &mupdf::Quad) -> Quad {
     [(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.ll.x, q.ll.y), (q.lr.x, q.lr.y)]
 }

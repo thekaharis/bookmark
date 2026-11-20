@@ -22,6 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config::{self, Config, Mode, Recolor};
 use crate::prefs::{Change, Prefs, Target};
+use crate::search::{self, Search};
 
 use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
@@ -133,6 +134,7 @@ pub struct Viewer {
 
     markup: Markup,
     fill: Fill,
+    search: Search,
     confirm: Option<Confirm>,
     /// Tabs to close once their save succeeds (from "Save" in a close prompt, or ^K D).
     close_after_save: Vec<DocId>,
@@ -192,6 +194,7 @@ impl Viewer {
             status_rx,
             markup: Markup::default(),
             fill: Fill::default(),
+            search: Search::default(),
             confirm: None,
             close_after_save: Vec::new(),
             quit_after_save: None,
@@ -603,7 +606,14 @@ impl Viewer {
                         t.scale = -1.0; // stale: re-render, keep showing the old pixels meanwhile
                     }
                 }
-                Event::Selection { doc, page, quads } => self.markup.selection_arrived(doc, page, quads),
+                Event::Selection { request, selection } => self.markup.selection_arrived(request, selection),
+                Event::SearchHits { doc, generation, hits, searched, done } => {
+                    self.search.arrived(doc, generation, hits, searched, done);
+                    let at = self.reading_position();
+                    if let Some(action) = self.search.pending_step(at) {
+                        self.search_action(action);
+                    }
+                }
                 Event::Edited { doc, state } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         t.edit = state;
@@ -733,10 +743,55 @@ impl Viewer {
             }
             Cmd::Help => self.help_open = !self.help_open,
             Cmd::GotoPage => self.focus_page_input = true,
+            Cmd::Copy => {
+                let text = self.tab().and_then(|t| self.markup.selected_text(t.id)).map(str::to_owned);
+                match text {
+                    Some(text) => {
+                        let words = text.split_whitespace().count();
+                        ctx.copy_text(text);
+                        self.toast(ctx, format!("Copied {words} word{}", if words == 1 { "" } else { "s" }));
+                    }
+                    None => self.toast(ctx, "Select some text first: drag across it with the Select tool".into()),
+                }
+            }
+            Cmd::Find => {
+                // Start from the selected text, if it's a short phrase.
+                let picked = self.tab().and_then(|t| self.markup.selected_text(t.id)).filter(|t| !t.contains('\n') && t.len() <= 120).map(str::to_owned);
+                self.search.show(picked.as_deref());
+            }
+            Cmd::FindNext | Cmd::FindPrev => {
+                if self.search.query.trim().is_empty() {
+                    self.search.show(None);
+                } else {
+                    self.search.open = true;
+                    let at = self.reading_position();
+                    if let Some(a) = self.search.step(if cmd == Cmd::FindNext { 1 } else { -1 }, at) {
+                        self.search_action(a);
+                    }
+                }
+            }
             _ => {
                 let msg = self.tab_mut().and_then(|tab| tab_command(tab, cmd, line, h));
                 if let Some(m) = msg {
                     self.toast(ctx, m);
+                }
+            }
+        }
+    }
+
+    /// Where the reader is: the page at the top of the view and the offset into it.
+    fn reading_position(&self) -> (usize, f32) {
+        self.tab().map_or((0, 0.0), |t| t.position().unwrap_or((t.current_page, 0.0)))
+    }
+
+    fn search_action(&mut self, action: search::Action) {
+        match action {
+            search::Action::Close => self.search.close(&self.worker),
+            search::Action::Show(i) => {
+                let (page, (top, bottom)) = (self.search.matches[i].page, self.search.matches[i].span());
+                let h = self.canvas_h;
+                if let Some(tab) = self.tab_mut() {
+                    reveal(tab, page, top, bottom, h);
                 }
             }
         }
@@ -916,7 +971,7 @@ impl Viewer {
         let Some(i) = self.active_idx() else { return };
         let view = &self.cfg.settings.view;
         let (gap, recolor) = (view.page_gap, view.recolor);
-        let Viewer { tabs, textures, textures_for, worker, idle, markup, fill, .. } = self;
+        let Viewer { tabs, textures, textures_for, worker, idle, markup, fill, search, .. } = self;
         let tab = &mut tabs[i];
         // Recoloured pages come from the worker already tinted; others get the theme's paper tint.
         let recolor = match recolor {
@@ -978,6 +1033,7 @@ impl Viewer {
             }
             // Highlight / draw / erase / select on the visible pages.
             let mut requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, p);
+            search.paint(ui, &geoms, tab_id);
             // Forms are filled in with the Select tool (the others draw on the page).
             if markup.tool == Tool::Select {
                 requests.extend(fill.canvas(ui, ui.clip_rect(), &geoms, tab_id, fields, p));
@@ -987,12 +1043,14 @@ impl Viewer {
 
         let (first, last, vp, requests) = out.inner;
         let mut reveal = None;
+        let mut scroll = 0.0;
         for r in requests {
             match r {
                 Request::Select(s) => worker.select(s),
                 Request::Edit(doc, edit) => worker.edit(doc, edit),
                 // A third of the way down the view, measured from the page box.
                 Request::Reveal { page, top } => reveal = Some((page, (top - doc.sizes[page].y0 - avail.y * 0.35 / zoom).max(0.0))),
+                Request::Scroll(dy) => scroll += dy,
             }
         }
         tab.scroll = out.state.clamped_offset();
@@ -1030,6 +1088,9 @@ impl Viewer {
         textures.retain(|pg, _| keep.contains(pg));
         if let Some((page, top)) = reveal {
             tab.jump_to(page, Some(top));
+        }
+        if scroll != 0.0 {
+            tab.scroll_by(0.0, scroll);
         }
     }
 
@@ -1392,6 +1453,19 @@ impl eframe::App for Viewer {
                 self.canvas_ui(ui, &p);
             });
 
+        let now = ctx.input(|i| i.time);
+        let doc = self.tab().and_then(|t| t.page_count().map(|n| (t.id, n, t.current_page)));
+        self.search.tick(now, &self.worker, doc, &ctx);
+        let at = self.reading_position();
+        if doc.is_some()
+            && let Some(action) = self.search.bar(&ctx, &p, canvas, at)
+        {
+            self.search_action(action);
+        }
+        // Esc closes the search bar too (once nothing on the page wanted it).
+        if self.search.open && !self.dialog_open() && !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.search.close(&self.worker);
+        }
         self.toasts_ui(&ctx, &p, canvas);
         self.keys.overlay(&ctx, &p, canvas.left_bottom() + vec2(14.0, -66.0)); // clear of the page pill
 
@@ -1548,6 +1622,19 @@ impl Viewer {
                 self.fill.type_text(&text);
             }
         }
+        // BOOKMARK_FIND=query opens the search bar; BOOKMARK_SELECT=page:x:y:page:x:y selects text.
+        if ready && !self.fill_shot_done && std::env::var_os("BOOKMARK_FIELD").is_none() {
+            self.fill_shot_done = true;
+            if let Ok(q) = std::env::var("BOOKMARK_FIND") {
+                self.search.show(Some(&q));
+            }
+            let nums: Vec<f32> = std::env::var("BOOKMARK_SELECT").unwrap_or_default().split(':').filter_map(|v| v.parse().ok()).collect();
+            if let (&[p0, x0, y0, p1, x1, y1], Some(t)) = (nums.as_slice(), self.tab()) {
+                let req = crate::worker::SelectRequest { doc: t.id, from: (p0 as usize, (x0, y0)), to: (p1 as usize, (x1, y1)), snap: bookmark_core::Snap::Chars };
+                self.markup.expect_text(req);
+                self.worker.select(req);
+            }
+        }
         if ready && let Some(d) = shot.dialog.take() {
             match d.as_str() {
                 "merge" => {
@@ -1632,6 +1719,18 @@ fn tab_command(tab: &mut Tab, cmd: Cmd, line: f32, h: f32) -> Option<String> {
         _ => {}
     }
     None
+}
+
+/// Scroll so the span `top..bottom` (page space) of `page` is in view, unless
+/// it already is (clear of the search bar above and the page pill below).
+fn reveal(tab: &mut Tab, page: usize, top: f32, bottom: f32, view_h: f32) {
+    let Some(doc) = tab.doc() else { return };
+    let (Some(s), Some(&page_top)) = (doc.sizes.get(page), doc.tops.get(page)) else { return };
+    let y = |v: f32| page_top + (v - s.y0) * tab.zoom;
+    let visible = y(top) >= tab.scroll.y + 56.0 && y(bottom) <= tab.scroll.y + view_h - 72.0;
+    if !visible {
+        tab.jump_to(page, Some((top - s.y0 - view_h * 0.35 / tab.zoom).max(0.0)));
+    }
 }
 
 /// A small ribbon with the marker's digit, drawn in the page margin.

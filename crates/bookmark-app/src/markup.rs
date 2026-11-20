@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use bookmark_core::{Annot, Point, Quad};
+use bookmark_core::{Annot, Point, Quad, Snap, TextSelection};
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, Ui, pos2, vec2,
@@ -53,6 +53,12 @@ pub struct Markup {
     /// Text under the current highlight drag, as last reported by the worker.
     preview: Option<(DocId, usize, Vec<Quad>)>,
     pub selected: Option<(DocId, i32)>,
+    /// Selected text (Select tool), as last reported by the worker.
+    pub text: Option<(SelectRequest, TextSelection)>,
+    /// The text selection last asked for (answers to older requests are dropped).
+    text_want: Option<SelectRequest>,
+    /// Where a text-selection drag started.
+    text_anchor: Option<(DocId, (usize, Point))>,
     /// Annotation under the pointer on the page, and under the mouse in the list.
     hover: Option<i32>,
     list_hover: Option<i32>,
@@ -60,7 +66,20 @@ pub struct Markup {
 
 impl Default for Markup {
     fn default() -> Self {
-        Self { tool: Tool::Select, highlight: 0, ink: 0, width: 1, drag: None, preview: None, selected: None, hover: None, list_hover: None }
+        Self {
+            tool: Tool::Select,
+            highlight: 0,
+            ink: 0,
+            width: 1,
+            drag: None,
+            preview: None,
+            selected: None,
+            text: None,
+            text_want: None,
+            text_anchor: None,
+            hover: None,
+            list_hover: None,
+        }
     }
 }
 
@@ -77,6 +96,13 @@ pub struct PageGeom {
     /// Top-left of the page box in page space (`PageSize::x0/y0`).
     pub origin: Point,
     pub zoom: f32,
+}
+
+/// The page nearest a screen position (the one under it, or the closest
+/// above or below), and the position in that page's space.
+fn nearest_page(pages: &[PageGeom], pos: Pos2) -> Option<(usize, Point)> {
+    let dist = |g: &PageGeom| if g.rect.y_range().contains(pos.y) { 0.0 } else { (g.rect.center().y - pos.y).abs() };
+    pages.iter().min_by(|a, b| dist(a).total_cmp(&dist(b))).map(|g| (g.page, g.to_page(pos)))
 }
 
 impl PageGeom {
@@ -100,6 +126,8 @@ pub enum Request {
     Edit(DocId, Edit),
     /// Scroll so this spot (page space `top`) is comfortably in view.
     Reveal { page: usize, top: f32 },
+    /// Scroll by this many points (a selection dragged past the edge).
+    Scroll(f32),
 }
 
 pub enum SidebarAction {
@@ -117,6 +145,13 @@ fn hit(annots: &[Annot], page: usize, (x, y): Point, slack: f32) -> Option<&Anno
         .iter()
         .filter(|a| a.page == page && x >= a.rect[0] - slack && x <= a.rect[2] + slack && y >= a.rect[1] - slack && y <= a.rect[3] + slack)
         .min_by(|a, b| area(a.rect).total_cmp(&area(b.rect)))
+}
+
+/// A quad's bounding box `[x0, y0, x1, y1]`.
+pub fn bbox(q: &Quad) -> [f32; 4] {
+    let xs = q.map(|p| p.0);
+    let ys = q.map(|p| p.1);
+    [xs.into_iter().fold(f32::MAX, f32::min), ys.into_iter().fold(f32::MAX, f32::min), xs.into_iter().fold(f32::MIN, f32::max), ys.into_iter().fold(f32::MIN, f32::max)]
 }
 
 fn area(r: [f32; 4]) -> f32 {
@@ -145,9 +180,87 @@ fn simplify(points: &[Point], eps: f32) -> Vec<Point> {
 
 impl Markup {
     /// The worker's answer to a selection request.
-    pub fn selection_arrived(&mut self, doc: DocId, page: usize, quads: Vec<Quad>) {
+    pub fn selection_arrived(&mut self, request: SelectRequest, selection: TextSelection) {
+        let (doc, page) = (request.doc, request.from.0);
         if matches!(self.drag, Some(Drag::Highlight { doc: d, page: p, .. }) if d == doc && p == page) {
+            let quads = selection.pages.into_iter().next().map(|(_, q)| q).unwrap_or_default();
             self.preview = Some((doc, page, quads));
+        } else if self.text_want == Some(request) {
+            self.text = Some((request, selection));
+        }
+    }
+
+    /// The selected text in `doc`, if any.
+    pub fn selected_text(&self, doc: DocId) -> Option<&str> {
+        self.text.as_ref().filter(|(r, s)| r.doc == doc && !s.text.is_empty()).map(|(_, s)| s.text.as_str())
+    }
+
+    pub fn clear_text(&mut self) {
+        self.text = None;
+        self.text_want = None;
+        self.text_anchor = None;
+    }
+
+    /// Expect the answer to `request` as the text selection (screenshot harness).
+    pub fn expect_text(&mut self, request: SelectRequest) {
+        self.text_want = Some(request);
+    }
+
+    /// Ask for the text between two points; the answer arrives as `selection_arrived`.
+    fn want_text(&mut self, request: SelectRequest, out: &mut Vec<Request>) {
+        if self.text_want != Some(request) {
+            self.text_want = Some(request);
+            out.push(Request::Select(request));
+        }
+    }
+
+    /// Text selection with the Select tool: drag to select (across pages), double-click
+    /// a word, triple-click a line, Shift+click to extend.
+    fn select_text(&mut self, ui: &Ui, resp: &egui::Response, area: Rect, pages: &[PageGeom], doc: DocId, out: &mut Vec<Request>) {
+        let press = ui.input(|i| i.pointer.press_origin());
+        let shift = ui.input(|i| i.modifiers.shift);
+        if resp.drag_started()
+            && self.hover.is_none()
+            && let Some(at) = press.and_then(|p| nearest_page(pages, p))
+        {
+            // Shift+drag extends the current selection.
+            let anchor = match &self.text {
+                Some((r, _)) if shift && r.doc == doc => r.from,
+                _ => at,
+            };
+            self.text_anchor = Some((doc, anchor));
+        }
+        if let (Some((d, anchor)), Some(pos)) = (self.text_anchor, resp.interact_pointer_pos())
+            && d == doc
+            && resp.dragged()
+        {
+            if let Some(to) = nearest_page(pages, pos) {
+                self.want_text(SelectRequest { doc, from: anchor, to, snap: Snap::Chars }, out);
+            }
+            // Past the top or bottom edge: scroll, faster the further out.
+            let edge = 28.0;
+            let dy = if pos.y > area.max.y - edge { pos.y - (area.max.y - edge) } else if pos.y < area.min.y + edge { pos.y - (area.min.y + edge) } else { 0.0 };
+            if dy != 0.0 {
+                out.push(Request::Scroll(dy.clamp(-60.0, 60.0) * 0.5));
+                ui.ctx().request_repaint();
+            }
+        }
+        if resp.drag_stopped() {
+            self.text_anchor = None;
+        }
+        let at = resp.interact_pointer_pos().and_then(|p| nearest_page(pages, p)).filter(|_| self.hover.is_none());
+        if resp.triple_clicked() && let Some(at) = at {
+            self.want_text(SelectRequest { doc, from: at, to: at, snap: Snap::Lines }, out);
+        } else if resp.double_clicked() && let Some(at) = at {
+            self.want_text(SelectRequest { doc, from: at, to: at, snap: Snap::Words }, out);
+        } else if resp.clicked() {
+            match (&self.text, at) {
+                (Some((r, _)), Some(at)) if shift && r.doc == doc => {
+                    let from = r.from;
+                    self.want_text(SelectRequest { doc, from, to: at, snap: Snap::Chars }, out);
+                }
+                _ => self.clear_text(),
+            }
         }
     }
 
@@ -164,8 +277,10 @@ impl Markup {
             .and_then(|(g, pos)| hit(annots, g.page, g.to_page(pos), 3.0 / g.zoom))
             .map(|a| a.id);
 
+        let over_page = resp.hover_pos().is_some_and(|pos| geom_at(pos).is_some());
         let cursor = match self.tool {
             Tool::Select if self.hover.is_some() => CursorIcon::PointingHand,
+            Tool::Select if over_page || self.text_anchor.is_some() => CursorIcon::Text,
             Tool::Select => CursorIcon::Default,
             Tool::Highlight => CursorIcon::Text,
             Tool::Pen | Tool::Eraser => CursorIcon::Crosshair,
@@ -181,6 +296,7 @@ impl Markup {
                 if resp.clicked() {
                     self.selected = self.hover.map(|id| (doc, id));
                 }
+                self.select_text(ui, &resp, area, pages, doc, &mut out);
             }
             Tool::Highlight => {
                 if resp.drag_started()
@@ -193,7 +309,7 @@ impl Markup {
                     && let Some(g) = pages.iter().find(|g| g.page == *page)
                     && resp.dragged()
                 {
-                    out.push(Request::Select(SelectRequest { doc: *doc, page: *page, from: *from, to: g.to_page(pos) }));
+                    out.push(Request::Select(SelectRequest { doc: *doc, from: (*page, *from), to: (*page, g.to_page(pos)), snap: Snap::Chars }));
                 }
                 if resp.drag_stopped()
                     && let (Some(Drag::Highlight { doc, page, .. }), Some((pdoc, ppage, quads))) = (self.drag.take(), self.preview.take())
@@ -265,12 +381,14 @@ impl Markup {
                 out.push(Request::Edit(doc, Edit::Delete { page: a.page, id: a.id }));
                 self.selected = None;
             }
-            let busy = self.drag.is_some() || self.tool != Tool::Select || self.selected.is_some();
+            let busy = self.drag.is_some() || self.tool != Tool::Select || self.selected.is_some() || self.text.is_some();
             if busy && i.consume_key(Modifiers::NONE, Key::Escape) {
                 if self.drag.take().is_some() {
                     self.preview = None;
                 } else if self.tool != Tool::Select {
                     self.tool = Tool::Select;
+                } else if self.text.is_some() {
+                    self.clear_text();
                 } else {
                     self.selected = None;
                 }
@@ -298,6 +416,20 @@ impl Markup {
             && d == doc
         {
             outline(id, p.accent, 1.5);
+        }
+
+        // Selected text.
+        if let Some((r, sel)) = &self.text
+            && r.doc == doc
+        {
+            let fill = p.accent.gamma_multiply(if p.dark { 0.42 } else { 0.30 });
+            for (page, quads) in &sel.pages {
+                let Some(g) = on_page(*page) else { continue };
+                for q in quads {
+                    let pts = vec![g.to_screen(q[0]), g.to_screen(q[1]), g.to_screen(q[3]), g.to_screen(q[2])];
+                    painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+                }
+            }
         }
 
         // Live previews.

@@ -288,8 +288,8 @@ impl Finder {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette, store: &RecentStore, close: &mut bool) {
-        Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::left_to_right(Align::Center), |ui| {
+        Frame::new().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::left_to_right(Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
                 icons::paint(ui.painter(), Icon::Search, r, p.muted);
                 ui.add_space(4.0);
@@ -299,6 +299,7 @@ impl Finder {
                         .hint_text(RichText::new(hint).color(p.faint))
                         .font(theme::mono(13.0))
                         .frame(Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
                         // Claim Tab, so egui doesn't move focus away (we use Tab to switch scope).
                         .lock_focus(true)
                         .desired_width(ui.available_width() - 210.0),

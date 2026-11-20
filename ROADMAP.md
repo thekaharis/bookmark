@@ -56,7 +56,9 @@ crates/
 - Low-res thumbnail pass first and the sharp pass second, so fast scrolling never shows blank pages.
 - Cancel in-flight renders via MuPDF `Cookie` when a page leaves the viewport.
 - Lazy page sizes for huge files: read `/MediaBox` from the page tree instead of loading each page (424 ms → ~50 ms).
-- Text selection + copy, search (`Page::search`) with hit highlighting, clickable links.
+- [x] Text selection (across pages; word and line snapping) and copy.
+- [x] Search: streamed from the worker between renders, starting at the reading position; matches marked; next/previous.
+- Clickable links.
 - Password-protected PDFs (prompt, then `authenticate`).
 - [x] Remember last position per file; recent files.
 - [x] Dark mode page recolouring (lightness inverted, hue kept, mapped to the theme's paper and ink).

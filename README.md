@@ -40,10 +40,12 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `^A` `^F` · `^S` `^D` | previous / next page · scroll left / right |
 | `^Q R` `^Q C` | start / end of document |
 | `^Q E` `^Q X` · `^Q S` `^Q D` | previous / next section · previous / next chapter |
-| `^Q I` · `^Q F` · `^Q P` | go to page · find in contents · back to previous position |
+| `^Q F` (⌘F) · `^L` (⌘G) · ⌘⇧G | search the text · next match · previous match |
+| `^Q I` · `^Q T` · `^Q P` | go to page · find in contents · back to previous position |
 | `^K 0–9` · `^Q 0–9` | set marker · jump to marker (saved per file) |
 | `^K O` `^K F` `^K S` `^K A` | find & open any PDF · recent files · save · save a copy |
 | `^K D` `^K Q` `^K X` | save & close · close without saving · quit |
+| `^K C` (⌘C) | copy the selected text |
 | `V` `H` `P` `E` · `^U` / ⌘Z · ⌘⇧Z | select / highlight / draw / erase tool · undo · redo |
 | `^K R` · `^K W` | merge PDFs · split pages |
 | `^N` `^P` | next / previous tab |
@@ -52,6 +54,10 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `^O P` · ⌘, | preferences |
 
 The usual macOS chords still work too (⌘O, ⌘W, ⌘⇧O, ⌘S, ⌘±, ⌘0, ⌘B, ⌘⇧B, ⌘[, ⌃Tab, ⌘1–9), as do arrows, Space, PgUp/PgDn, Home/End. Tabs can also be reordered by dragging and closed with a middle-click. Every shortcut can be changed (see *Preferences* below).
+
+**Selecting and copying text.** With the Select tool, drag across text to select it, even across pages (drag past the top or bottom edge and the view scrolls along). Double-click selects a word, triple-click a line, Shift+click or Shift+drag extends the selection; Esc or a click clears it. ⌘C (or `^K C`) copies it, one line per line of the page.
+
+**Searching.** ⌘F (or `^Q F`) opens a search bar at the top of the page, filled in with the selected text if there is some. Matches appear as you type: the search starts at the page you're reading, runs in the background between page renders (so scrolling stays smooth), and marks every match on the pages. Enter and Shift+Enter (or `^L` / ⌘G and ⌘⇧G, which also work with the bar closed) step through them; the view only scrolls when the next match is off screen. Esc closes the bar. Searching ignores case.
 
 **Highlighting and drawing.** The *Markup* tab in the sidebar (`^O M`) holds the tools: Highlight (drag across text), Draw (freehand, five colours, three widths), Erase (click or drag over marks) and Select (click a mark, ⌫ deletes; Esc steps back). It lists every highlight and drawing in the document with its text; click one to jump there. Marks are standard PDF annotations, so other readers show them. Saving (`^K S`, ⌘S) appends the changes to the file; closing or quitting with unsaved marks asks first. Files inside app bundles can't be saved in place; use *Save a copy*.
 

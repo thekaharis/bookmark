@@ -117,10 +117,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 /// Search box with a leading magnifier, borderless until focused.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let p = theme::palette(ui.ctx());
-    let frame = Frame::new().fill(Color32::TRANSPARENT).corner_radius(p.r(RADIUS_CTRL)).inner_margin(Margin::symmetric(8, 4));
+    // The row is as tall as the text box (egui's 26 pt), so icon and text share one centre line.
+    let frame = Frame::new().fill(Color32::TRANSPARENT).corner_radius(p.r(RADIUS_CTRL)).inner_margin(Margin::symmetric(8, 1));
     frame
         .show(ui, |ui| {
-            let row = vec2(ui.available_width(), 20.0);
+            let row = vec2(ui.available_width(), 26.0);
             ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                 icons::paint(ui.painter(), Icon::Search, r, p.muted);
@@ -128,6 +129,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
                     TextEdit::singleline(text)
                         .hint_text(egui::RichText::new(hint).color(p.muted))
                         .frame(Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
                         .desired_width(f32::INFINITY),
                 )
             })
