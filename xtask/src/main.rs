@@ -129,6 +129,16 @@ fn info_plist(version: &str) -> String {
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <!-- Offer Bookmark for PDFs in Finder (Open With, and as the default app). -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>PDF document</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+        </dict>
+    </array>
     <!-- Shown by macOS when quick open first searches these places for PDFs. -->
     <key>NSDocumentsFolderUsageDescription</key><string>Bookmark searches your Documents folder for PDFs to open.</string>
     <key>NSDownloadsFolderUsageDescription</key><string>Bookmark searches your Downloads folder for PDFs to open.</string>

@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config::{self, Config, Mode, Recolor};
+use crate::open_docs;
 use crate::prefs::{Change, Prefs, Target};
 use crate::search::{self, Search};
 
@@ -221,6 +222,10 @@ impl Viewer {
         if let Some(tool) = v.shot.as_ref().and_then(|s| s.tool) {
             v.markup.tool = tool;
         }
+        // A document that launched the app (a Finder double-click) counts as given.
+        open_docs::set_context(ctx);
+        let mut initial = initial;
+        initial.extend(open_docs::take());
         // No files given: pick up the last session's tabs, if that's wanted.
         if initial.is_empty() && v.cfg.settings.files.reopen_tabs && v.shot.is_none() {
             let (paths, active) = crate::recent::load_session();
@@ -1412,6 +1417,10 @@ impl eframe::App for Viewer {
         self.watch_config(&ctx);
         let p = theme::palette(&ctx);
         self.handle_events(&ctx);
+        let opened = open_docs::take();
+        if !opened.is_empty() {
+            self.open_paths(opened);
+        }
         self.handle_input(&ctx);
         // The window's close button or ⌘Q: ask about unsaved changes first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tabs.iter().any(|t| t.edit.dirty) {

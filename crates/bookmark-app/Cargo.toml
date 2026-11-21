@@ -20,3 +20,10 @@ serde = { version = "1", features = ["derive"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display", "serde"] }
 # Finding installed fonts by family name, for the font setting.
 fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
+# Our own winit event loop, so documents macOS asks us to open can be caught
+# (see open_docs.rs). Same version eframe uses.
+winit = { version = "0.30", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSURL", "NSString"] }

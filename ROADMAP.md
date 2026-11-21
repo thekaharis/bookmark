@@ -44,7 +44,7 @@ crates/
 - [x] Page navigation: page box, ◀ ▶, ←/→, Space/PageUp/PageDown, Home/End
 - [x] Merge dialog (reorder list) and Split dialog (`1-3; 4; 5-end`, `each`), run off the UI thread
 - [x] `bm` CLI with `bench` for regression-testing speed and memory
-- [x] Open via ⌘O, drag-and-drop, or command-line argument
+- [x] Open via ⌘O, drag-and-drop, command-line argument, or from Finder (double-click, Open With, the Dock icon)
 - [x] WordStar keyboard control: Ctrl diamond, ^K/^Q/^O prefixes with hesitation menus, ^J help sheet, markers 0–9, back history, section/chapter jumps
 - [x] Recent files (^K F): keyboard-driven; last page and markers restored on reopen
 - [x] Quick open (^K O / ⌘O): fzy fuzzy matching over recent files and every PDF in the home folder (Spotlight), name matches first, highlighted

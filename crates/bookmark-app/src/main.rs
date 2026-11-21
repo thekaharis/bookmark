@@ -9,6 +9,7 @@ mod fuzzy;
 mod icons;
 mod keys;
 mod markup;
+mod open_docs;
 mod prefs;
 mod recent;
 mod search;
@@ -53,9 +54,16 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    // Our own event loop rather than eframe::run_native, so the documents macOS
+    // asks us to open (Finder double-click, Open With) can be caught first.
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    open_docs::install();
+    let mut app = eframe::create_native(
         "Bookmark",
         options,
         Box::new(move |cc| Ok(Box::new(viewer::Viewer::new(cc, initial)))),
-    )
+        &event_loop,
+    );
+    event_loop.run_app(&mut app)?;
+    Ok(())
 }
