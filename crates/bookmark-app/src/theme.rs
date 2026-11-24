@@ -399,6 +399,12 @@ pub fn apply(ctx: &egui::Context, l: Look) {
 
 fn visuals(p: &Palette) -> Visuals {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
+    // macOS fonts (like Helvetica Neue) are designed for unhinted rendering;
+    // TrueType hinting distorts curves (e.g. `r`, `n`) on Retina displays.
+    #[cfg(target_os = "macos")]
+    {
+        v.text_options.font_hinting = false;
+    }
     v.override_text_color = Some(p.text);
     v.weak_text_color = Some(p.muted);
     v.hyperlink_color = p.accent;

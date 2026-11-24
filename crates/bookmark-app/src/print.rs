@@ -394,7 +394,8 @@ impl PrintDialog {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Print").font(theme::medium(14.0)).color(p.text));
                     ui.add_space(2.0);
-                    ui.label(RichText::new(format!("{} · {} pages", target.name, target.page_count)).color(p.muted));
+                    let pages_label = if target.page_count == 1 { "1 page".to_owned() } else { format!("{} pages", target.page_count) };
+                    ui.label(RichText::new(format!("{} · {pages_label}", target.name)).color(p.muted));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     close |= widgets::icon_button(ui, Icon::Close, "Close  esc").clicked();
