@@ -8,6 +8,7 @@ mod fonts;
 mod fuzzy;
 mod icons;
 mod keys;
+mod links;
 mod markup;
 mod open_docs;
 mod prefs;

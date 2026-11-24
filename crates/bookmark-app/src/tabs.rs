@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use bookmark_core::{Annot, Field, Metadata, OutlineItem, PageSize};
+use bookmark_core::{Annot, Field, Link, Metadata, OutlineItem, PageSize};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon};
@@ -168,6 +168,8 @@ pub struct Tab {
     pub annots: Vec<Annot>,
     /// Form fields, as last reported by the worker.
     pub fields: Vec<Field>,
+    /// Clickable links, as last reported by the worker.
+    pub links: Vec<Link>,
     /// Unsaved changes and undo/redo availability.
     pub edit: EditState,
 }
@@ -200,6 +202,7 @@ impl Tab {
             pending_jump: None,
             annots: Vec::new(),
             fields: Vec::new(),
+            links: Vec::new(),
             edit: EditState::default(),
         }
     }

@@ -34,6 +34,7 @@ use eframe::egui::{
 use crate::devshot::DevShot;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Keys};
+use crate::links::{self, LinkClick};
 use crate::markup::{HIGHLIGHTS, INKS, Markup, PageGeom, Request, SidebarAction, Tool, WIDTHS};
 use bookmark_core::FieldKind;
 use crate::fill::Fill;
@@ -610,6 +611,7 @@ impl Viewer {
                         let pages = info.sizes.len();
                         t.annots = info.annots;
                         t.fields = info.fields;
+                        t.links = info.links;
                         t.state = DocState::Ready(OpenDoc::new(info.sizes, outline, meta));
                         t.pending_scroll = Some(Vec2::ZERO);
                         // Pick up where you left off, with your markers.
@@ -650,12 +652,14 @@ impl Viewer {
                         }
                     }
                 }
-                Event::PageChanged { doc, page, annots, fields } => {
+                Event::PageChanged { doc, page, annots, fields, links } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         t.annots.retain(|a| a.page != page);
                         t.annots.extend(annots);
                         t.fields.retain(|f| f.page != page);
                         t.fields.extend(fields);
+                        t.links.retain(|l| l.page != page);
+                        t.links.extend(links);
                     }
                     if self.textures_for == Some(doc)
                         && let Some(t) = self.textures.get_mut(&page)
@@ -663,10 +667,11 @@ impl Viewer {
                         t.scale = -1.0; // stale: re-render, keep showing the old pixels meanwhile
                     }
                 }
-                Event::DocReloaded { doc, annots, fields, file_size } => {
+                Event::DocReloaded { doc, annots, fields, links, file_size } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         t.annots = annots;
                         t.fields = fields;
+                        t.links = links;
                         if let DocState::Ready(d) = &mut t.state {
                             d.meta.file_size = file_size;
                         }
@@ -1014,6 +1019,7 @@ impl Viewer {
         if tab.doc().is_none() {
             return;
         }
+        let mut external = None;
         match side {
             SideTab::Markup => {
                 let mut edit_state = tab.edit;
@@ -1034,12 +1040,17 @@ impl Viewer {
                     None => {}
                 }
             }
-            SideTab::Contents => contents_ui(ui, p, tab, focus_filter),
+            SideTab::Contents => external = contents_ui(ui, p, tab, focus_filter),
             SideTab::Info => {
                 if info_ui(ui, p, tab, cached, tex_bytes, open_tabs) {
                     worker.edit(tab.id, Edit::ResetForm);
                 }
             }
+        }
+        if let Some(url) = external
+            && let Err(e) = links::open_external(&url)
+        {
+            self.toast(ui.ctx(), format!("Error: {e}"));
         }
     }
 
@@ -1113,6 +1124,7 @@ impl Viewer {
         tab.layout(avail, gap);
         let (zoom, markers) = (tab.zoom, tab.markers);
         let DocState::Ready(doc) = &tab.state else { return };
+        let page_count = doc.sizes.len();
 
         // Per-tab scroll state: egui remembers each tab's offset under its own id.
         let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab.id));
@@ -1122,7 +1134,7 @@ impl Viewer {
 
         let shadow = Shadow { offset: [0, 2], blur: 14, spread: 0, color: p.shadow };
         let tex_ref = &*textures;
-        let (tab_id, annots, fields) = (tab.id, &tab.annots, &tab.fields);
+        let (tab_id, annots, fields, tab_links) = (tab.id, &tab.annots, &tab.fields, &tab.links);
         let out = area.show_viewport(ui, |ui, vp| {
             let mut geoms = Vec::new();
             let content = vec2(doc.content.x.max(vp.width()), doc.content.y);
@@ -1156,7 +1168,7 @@ impl Viewer {
                 geoms.push(PageGeom { page: i, rect, origin: (s.x0, s.y0), zoom });
             }
             // Highlight / draw / erase / select on the visible pages.
-            let mut requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, p);
+            let mut requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, tab_links, !fill.active(), p);
             search.paint(ui, &geoms, tab_id);
             // Forms are filled in with the Select tool (the others draw on the page).
             if markup.tool == Tool::Select {
@@ -1172,6 +1184,7 @@ impl Viewer {
         let (first, last, vp, requests) = out.inner;
         let mut reveal = None;
         let mut scroll = 0.0;
+        let mut link_click = None;
         for r in requests {
             match r {
                 Request::Select(s) => worker.select(s),
@@ -1179,6 +1192,7 @@ impl Viewer {
                 // A third of the way down the view, measured from the page box.
                 Request::Reveal { page, top } => reveal = Some((page, (top - doc.sizes[page].y0 - avail.y * 0.35 / zoom).max(0.0))),
                 Request::Scroll(dy) => scroll += dy,
+                Request::Link(click) => link_click = Some(click),
             }
         }
         tab.scroll = out.state.clamped_offset();
@@ -1219,6 +1233,24 @@ impl Viewer {
         }
         if scroll != 0.0 {
             tab.scroll_by(0.0, scroll);
+        }
+
+        // Link clicks act last, so they can override a reveal from this frame.
+        let mut link_error = None;
+        if let Some(click) = link_click {
+            match click {
+                LinkClick::Internal { page, top } => {
+                    // Link targets are in page space measured from the page's top
+                    // edge (like outline targets), so they go straight to the
+                    // layout; clamping guards against a stale target page.
+                    let page = page.min(page_count.saturating_sub(1));
+                    tab.leap_to(page, top);
+                }
+                LinkClick::External(url) => link_error = links::open_external(&url).err(),
+            }
+        }
+        if let Some(e) = link_error {
+            self.toast(ui.ctx(), format!("Error: {e}"));
         }
     }
 
@@ -1325,13 +1357,14 @@ impl Viewer {
     }
 }
 
-fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut bool) {
+/// Outline tree. Returns an external URL the user asked to open, if any.
+fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut bool) -> Option<String> {
     let active = tab.active_outline();
-    let Some(doc) = tab.doc() else { return };
+    let Some(doc) = tab.doc() else { return None };
     if doc.outline.is_empty() {
         ui.add_space(12.0);
         ui.label(RichText::new("This document has no outline.").color(p.faint));
-        return;
+        return None;
     }
 
     // Reveal the section being read when it changes.
@@ -1350,7 +1383,7 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
     ui.add_space(4.0);
 
     let scroll_to_active = std::mem::take(&mut tab.tree_scroll_to);
-    let Some(doc) = tab.doc() else { return };
+    let Some(doc) = tab.doc() else { return None };
     let filter = tab.filter.trim().to_lowercase();
     let visible: Vec<usize> = if filter.is_empty() {
         (0..doc.outline.len()).filter(|&i| doc.ancestors(i).all(|a| tab.expanded.contains(&a))).collect()
@@ -1368,14 +1401,18 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
     }
 
     let mut jump = None;
+    let mut open = None;
     let mut toggle = None;
     // Enter in the filter jumps to the first match.
     if enter
         && !filter.is_empty()
         && let Some(item) = visible.first().map(|&i| &doc.outline[i])
-        && let Some(pg) = item.page
     {
-        jump = Some((pg, item.top));
+        if let Some(pg) = item.page {
+            jump = Some((pg, item.top));
+        } else if let Some(uri) = &item.uri {
+            open = Some(uri.clone());
+        }
     }
     area.show_rows(ui, TREE_ROW_H, visible.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1395,6 +1432,9 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
             } else if row.clicked() {
                 if let Some(pg) = item.page {
                     jump = Some((pg, item.top));
+                } else if let Some(uri) = &item.uri {
+                    // An outline entry pointing outside the document.
+                    open = Some(uri.clone());
                 }
                 if doc.has_children[i] && !tab.expanded.contains(&i) {
                     toggle = Some(i);
@@ -1410,6 +1450,7 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
     if let Some((pg, top)) = jump {
         tab.leap_to(pg, top);
     }
+    open
 }
 
 /// Returns true when "Reset form" was clicked.

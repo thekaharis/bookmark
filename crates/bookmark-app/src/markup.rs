@@ -7,13 +7,14 @@
 
 use std::collections::HashSet;
 
-use bookmark_core::{Annot, Point, Quad, Snap, TextSelection};
+use bookmark_core::{Annot, Link, Point, Quad, Snap, TextSelection};
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, Id, Key, Layout, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
+use crate::links::{self, LinkClick};
 use crate::theme::{self, Palette, RADIUS_CTRL};
 use crate::widgets::{self, icon_button};
 use crate::worker::{DocId, Edit, EditState, SelectRequest};
@@ -106,7 +107,7 @@ fn nearest_page(pages: &[PageGeom], pos: Pos2) -> Option<(usize, Point)> {
 }
 
 impl PageGeom {
-    fn to_page(&self, p: Pos2) -> Point {
+    pub fn to_page(&self, p: Pos2) -> Point {
         let p = self.rect.clamp(p); // drags that leave the page stay on its edge
         (self.origin.0 + (p.x - self.rect.min.x) / self.zoom, self.origin.1 + (p.y - self.rect.min.y) / self.zoom)
     }
@@ -128,6 +129,8 @@ pub enum Request {
     Reveal { page: usize, top: f32 },
     /// Scroll by this many points (a selection dragged past the edge).
     Scroll(f32),
+    /// Open a link that was clicked on the page.
+    Link(LinkClick),
 }
 
 pub enum SidebarAction {
@@ -265,7 +268,20 @@ impl Markup {
     }
 
     /// Input and previews on the visible pages. `area` is the visible canvas.
-    pub fn canvas(&mut self, ui: &mut Ui, area: Rect, pages: &[PageGeom], doc: DocId, annots: &[Annot], p: &Palette) -> Vec<Request> {
+    /// `links_enabled` is false while a form field has the spotlight, so typing
+    /// never triggers a link.
+    #[allow(clippy::too_many_arguments)] // one canvas entry point, all state explicit
+    pub fn canvas(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        pages: &[PageGeom],
+        doc: DocId,
+        annots: &[Annot],
+        links: &[Link],
+        links_enabled: bool,
+        p: &Palette,
+    ) -> Vec<Request> {
         let mut out = Vec::new();
         let resp = ui.interact(area, Id::unique(("markup-canvas", doc)), Sense::CLICK | Sense::DRAG);
         let geom_at = |pos: Pos2| pages.iter().find(|g| g.rect.contains(pos));
@@ -365,6 +381,15 @@ impl Markup {
 
         self.keys(ui, doc, annots, &mut out);
         self.paint(ui, pages, doc, annots, p);
+        // Links last: with the Select tool only, after the text tools have set
+        // their cursor, so hovering a link keeps the pointing hand. Links sense
+        // clicks but not drags, so dragging across linked text still selects.
+        if links_enabled
+            && self.tool == Tool::Select
+            && let Some(click) = links::canvas(ui, pages, links, p)
+        {
+            out.push(Request::Link(click));
+        }
         out
     }
 

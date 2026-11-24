@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bookmark_core::{Annot, Doc, Field, Hit, Metadata, OutlineItem, PageInfo, Point, Quad, Snap, TextSelection};
+use bookmark_core::{Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, Point, Quad, Snap, TextSelection};
 use eframe::egui;
 
 /// Identifies an open document. Assigned by the UI, one per tab.
@@ -63,10 +63,10 @@ pub enum Event {
     /// Ready to upload: built here so the UI thread never touches pixels.
     Rendered { job: Job, image: egui::ColorImage },
     RenderFailed { job: Job, error: String },
-    /// A page changed: its annotations and form fields now, and its pixels are stale.
-    PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field> },
+    /// A page changed: its annotations, form fields and links now, and its pixels are stale.
+    PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link> },
     /// Document was rewritten and reopened on save: all annotation/field IDs were refreshed.
-    DocReloaded { doc: DocId, annots: Vec<Annot>, fields: Vec<Field>, file_size: u64 },
+    DocReloaded { doc: DocId, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link>, file_size: u64 },
     /// Text between two points (for a highlight drag or a text selection), echoing the request.
     Selection { request: SelectRequest, selection: TextSelection },
     /// Search matches on some pages. `searched`: pages done so far; `done`: all of them.
@@ -365,7 +365,7 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
                         undo_pages.clear();
                         redo_pages.clear();
                         if let Ok(info) = doc.page_info() {
-                            out.push(Event::DocReloaded { doc: id, annots: info.annots, fields: info.fields, file_size: report.file_size });
+                            out.push(Event::DocReloaded { doc: id, annots: info.annots, fields: info.fields, links: info.links, file_size: report.file_size });
                         }
                     }
                     out.push(Event::Saved { doc: id, copy: None, file_size: Some(report.file_size), result: Ok(()) });
@@ -392,7 +392,7 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
     }
     let mut events: Vec<Event> = pages
         .into_iter()
-        .filter_map(|page| Some(Event::PageChanged { doc: id, page, annots: doc.annotations(page).ok()?, fields: doc.fields(page).ok()? }))
+        .filter_map(|page| Some(Event::PageChanged { doc: id, page, annots: doc.annotations(page).ok()?, fields: doc.fields(page).ok()?, links: doc.links(page).ok()? }))
         .collect();
     events.push(Event::Edited { doc: id, state: edit_state(doc) });
     events

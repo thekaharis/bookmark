@@ -90,6 +90,8 @@ pub struct PageInfo {
     pub sizes: Vec<PageSize>,
     pub annots: Vec<Annot>,
     pub fields: Vec<crate::forms::Field>,
+    /// Clickable links on every page.
+    pub links: Vec<crate::links::Link>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +118,7 @@ impl Doc {
             info.sizes.push(PageSize { width: b.width(), height: b.height(), x0: b.x0, y0: b.y0 });
             info.annots.extend(page_annots(&page, i as usize)?);
             info.fields.extend(crate::forms::page_fields(&page, i as usize)?);
+            info.links.extend(crate::links::page_links(&page, i as usize)?);
         }
         Ok(info)
     }
