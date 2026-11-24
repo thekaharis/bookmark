@@ -32,7 +32,9 @@ fn sample_pdf(path: &Path) {
 }
 
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bookmark-markup-{}", std::process::id()));
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("bookmark-markup-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }
@@ -88,14 +90,16 @@ fn highlight_draw_undo_save_reopen() {
 
 #[test]
 fn refuses_to_save_inside_app_bundles() {
-    let dir = temp("Thing.app");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("manual.pdf");
-    sample_pdf(&path);
-    let mut doc = Doc::open(&path).unwrap();
-    let (quads, _) = doc.select(0, (70.0, 85.0), (400.0, 85.0)).unwrap();
-    doc.add_highlight(0, &quads, [1.0, 1.0, 0.0]).unwrap();
-    assert!(doc.save().is_err());
+    for bundle in ["Thing.app", "Thing.APP"] {
+        let dir = temp(bundle);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manual.pdf");
+        sample_pdf(&path);
+        let mut doc = Doc::open(&path).unwrap();
+        let (quads, _) = doc.select(0, (70.0, 85.0), (400.0, 85.0)).unwrap();
+        doc.add_highlight(0, &quads, [1.0, 1.0, 0.0]).unwrap();
+        assert!(doc.save().is_err(), "{bundle} must be rejected");
+    }
 }
 
 #[test]
@@ -110,9 +114,75 @@ fn damaged_files_are_rewritten_not_appended() {
     let mut doc = Doc::open(&path).unwrap();
     let (quads, _) = doc.select(0, (70.0, 85.0), (400.0, 85.0)).unwrap();
     doc.add_highlight(0, &quads, [1.0, 1.0, 0.0]).unwrap();
-    doc.save().unwrap();
+    let report = doc.save_report().unwrap();
+    assert!(report.rewritten);
+    assert_eq!(report.file_size, std::fs::metadata(&path).unwrap().len());
     assert!(!doc.is_dirty());
     // The reopened handle still works, and the file now holds the highlight.
     assert_eq!(doc.annotations(0).unwrap().len(), 1);
     assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().annots.len(), 1);
+}
+
+#[test]
+fn save_copy_refuses_to_overwrite_open_file() {
+    let path = temp("self-copy.pdf");
+    sample_pdf(&path);
+    let orig = std::fs::read(&path).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    assert!(doc.save_copy(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), orig, "original file untouched");
+}
+
+#[test]
+fn save_refuses_when_file_changed_or_deleted_externally() {
+    let path = temp("external.pdf");
+    sample_pdf(&path);
+    let mut doc = Doc::open(&path).unwrap();
+    let (quads, _) = doc.select(0, (70.0, 85.0), (400.0, 85.0)).unwrap();
+    doc.add_highlight(0, &quads, [1.0, 1.0, 0.0]).unwrap();
+
+    // Another process modifies the file on disk.
+    let mut modified = std::fs::read(&path).unwrap();
+    modified.extend_from_slice(b"% external change\n");
+    std::fs::write(&path, &modified).unwrap();
+    assert!(doc.save().is_err(), "must not append onto externally modified file");
+    assert_eq!(std::fs::read(&path).unwrap(), modified, "external file preserved");
+
+    // Or deletes it.
+    std::fs::remove_file(&path).unwrap();
+    assert!(doc.save().is_err(), "must not save onto deleted path");
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn full_rewrite_preserves_symlink_and_cleans_up_temp_files() {
+    let dir = temp("symlink-dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = dir.join("real.pdf");
+    let link = dir.join("link.pdf");
+    sample_pdf(&real);
+    let bytes = std::fs::read(&real).unwrap();
+    let damaged = String::from_utf8_lossy(&bytes).replace("startxref\n", "startxref\n9");
+    std::fs::write(&real, damaged.as_bytes()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let mut doc = Doc::open(&link).unwrap();
+    let (quads, _) = doc.select(0, (70.0, 85.0), (400.0, 85.0)).unwrap();
+    doc.add_highlight(0, &quads, [1.0, 1.0, 0.0]).unwrap();
+    let report = doc.save_report().unwrap();
+    assert!(report.rewritten);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "symlink preserved");
+    assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600, "permissions preserved");
+    assert_eq!(Doc::open(&real).unwrap().page_info().unwrap().annots.len(), 1);
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("bookmark-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "no temp files left behind: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

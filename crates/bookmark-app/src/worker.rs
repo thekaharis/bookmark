@@ -65,13 +65,15 @@ pub enum Event {
     RenderFailed { job: Job, error: String },
     /// A page changed: its annotations and form fields now, and its pixels are stale.
     PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field> },
+    /// Document was rewritten and reopened on save: all annotation/field IDs were refreshed.
+    DocReloaded { doc: DocId, annots: Vec<Annot>, fields: Vec<Field>, file_size: u64 },
     /// Text between two points (for a highlight drag or a text selection), echoing the request.
     Selection { request: SelectRequest, selection: TextSelection },
     /// Search matches on some pages. `searched`: pages done so far; `done`: all of them.
     SearchHits { doc: DocId, generation: u64, hits: Vec<(usize, Vec<Hit>)>, searched: usize, done: bool },
     Edited { doc: DocId, state: EditState },
     /// `copy`: where a copy was written, if this was "save a copy".
-    Saved { doc: DocId, copy: Option<PathBuf>, result: Result<(), String> },
+    Saved { doc: DocId, copy: Option<PathBuf>, file_size: Option<u64>, result: Result<(), String> },
     EditFailed { error: String },
 }
 
@@ -228,19 +230,20 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
 
     let mut docs: HashMap<DocId, Open> = HashMap::new();
     let (lock, cv) = &*inbox;
+    let mut ui_gone = false;
 
     loop {
-        // Priority: free memory, apply edits in order, follow a drag, open, then render.
+        // Priority: free memory, apply edits in order (including draining saves on quit),
+        // follow a drag, open, then render.
         let task = {
-            let mut g = cv.wait_while(lock.lock().unwrap(), |i| !i.quit && i.idle()).unwrap();
-            if g.quit {
-                return;
-            }
+            let mut g = cv.wait_while(lock.lock().unwrap(), |i| !i.quit && !ui_gone && i.idle()).unwrap();
             if !g.close.is_empty() {
                 Task::Close(std::mem::take(&mut g.close))
             } else if !g.edits.is_empty() {
                 let (d, e) = g.edits.remove(0);
                 Task::Edit(d, e, g.author.clone())
+            } else if g.quit || ui_gone {
+                return;
             } else if let Some(s) = g.select.take() {
                 Task::Select(s)
             } else if !g.open.is_empty() {
@@ -266,13 +269,26 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
                 }
                 continue;
             }
-            Task::Edit(id, edit, author) => match docs.get_mut(&id) {
-                Some(open) => {
-                    open.doc.set_author(Some(author));
-                    apply(id, open, edit)
+            Task::Edit(id, edit, author) => {
+                if let Edit::SaveCopy(ref dst) = edit
+                    && let Some((&other_id, _)) = docs.iter().find(|(_, open)| bookmark_core::same_file(open.doc.path(), dst))
+                {
+                    let msg = if other_id == id {
+                        "cannot save a copy over the currently open file; use Save instead"
+                    } else {
+                        "that file is currently open in another tab; close it or choose a different name"
+                    };
+                    vec![Event::Saved { doc: id, copy: Some(dst.clone()), file_size: None, result: Err(msg.into()) }]
+                } else {
+                    match docs.get_mut(&id) {
+                        Some(open) => {
+                            open.doc.set_author(Some(author));
+                            apply(id, open, edit)
+                        }
+                        None => continue,
+                    }
                 }
-                None => continue,
-            },
+            }
             Task::Select(request) => {
                 let Some(open) = docs.get(&request.doc) else { continue };
                 match open.doc.select_text(request.from, request.to, request.snap) {
@@ -313,12 +329,17 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             }
         };
 
-        for event in events {
-            if tx.send(event).is_err() {
-                return; // UI is gone
+        if !ui_gone {
+            for event in events {
+                if tx.send(event).is_err() {
+                    ui_gone = true; // UI is gone; finish draining queued edits before exiting
+                    break;
+                }
+            }
+            if !ui_gone {
+                ctx.request_repaint();
             }
         }
-        ctx.request_repaint();
     }
 }
 
@@ -336,18 +357,29 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
         Edit::Undo => Ok(doc.undo().then(|| undo_pages.pop()).flatten().inspect(|p| redo_pages.push(p.clone())).unwrap_or_default()),
         Edit::Redo => Ok(doc.redo().then(|| redo_pages.pop()).flatten().inspect(|p| undo_pages.push(p.clone())).unwrap_or_default()),
         Edit::Save => {
-            let result = doc.save();
-            if result.is_ok() && !doc.can_undo() {
-                // A full rewrite reopened the file, which starts a fresh history.
-                undo_pages.clear();
-                redo_pages.clear();
+            let mut out = Vec::new();
+            match doc.save_report() {
+                Ok(report) => {
+                    if report.rewritten {
+                        // A full rewrite reopened the file: history resets and xref IDs may have changed.
+                        undo_pages.clear();
+                        redo_pages.clear();
+                        if let Ok(info) = doc.page_info() {
+                            out.push(Event::DocReloaded { doc: id, annots: info.annots, fields: info.fields, file_size: report.file_size });
+                        }
+                    }
+                    out.push(Event::Saved { doc: id, copy: None, file_size: Some(report.file_size), result: Ok(()) });
+                }
+                Err(e) => {
+                    out.push(Event::Saved { doc: id, copy: None, file_size: None, result: Err(format!("{e:#}")) });
+                }
             }
-            let saved = Event::Saved { doc: id, copy: None, result: result.map_err(|e| format!("{e:#}")) };
-            return vec![saved, Event::Edited { doc: id, state: edit_state(doc) }];
+            out.push(Event::Edited { doc: id, state: edit_state(doc) });
+            return out;
         }
         Edit::SaveCopy(dst) => {
             let result = doc.save_copy(&dst).map_err(|e| format!("{e:#}"));
-            return vec![Event::Saved { doc: id, copy: Some(dst), result }];
+            return vec![Event::Saved { doc: id, copy: Some(dst), file_size: None, result }];
         }
     };
     let pages = match changed {
@@ -493,6 +525,66 @@ mod tests {
         assert!(!state.dirty);
         drop(w);
         assert_eq!(Doc::open(&path).unwrap().page_info().unwrap().annots.len(), 1, "the highlight is in the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_drains_queued_saves_on_drop_and_guards_open_copy_targets() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.pdf");
+        let b = dir.join("b.pdf");
+        let copy = dir.join("copy.pdf");
+        sample_pdf(&a);
+        sample_pdf(&b);
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, a.clone());
+        w.open(2, b.clone());
+        let _ = next(&w, |e| matches!(e, Event::Opened { doc: 1, .. }));
+        let _ = next(&w, |e| matches!(e, Event::Opened { doc: 2, .. }));
+
+        // Cannot save a copy over self or another open tab.
+        w.edit(1, Edit::SaveCopy(b.clone()));
+        let Event::Saved { result, .. } = next(&w, |e| matches!(e, Event::Saved { doc: 1, .. })) else { unreachable!() };
+        assert!(result.is_err(), "cannot overwrite another open tab");
+
+        // Queue edits + Save + SaveCopy and drop the worker immediately without waiting.
+        w.edit(1, Edit::Ink { page: 0, strokes: vec![vec![(50.0, 50.0), (120.0, 80.0)]], color: [0.2, 0.2, 0.2], width: 2.0 });
+        w.edit(1, Edit::Save);
+        w.edit(1, Edit::SaveCopy(copy.clone()));
+        drop(w);
+
+        assert_eq!(Doc::open(&a).unwrap().page_info().unwrap().annots.len(), 1, "queued Save drained before exit");
+        assert_eq!(Doc::open(&copy).unwrap().page_info().unwrap().annots.len(), 1, "queued SaveCopy drained before exit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_rewrite_save_emits_doc_reloaded() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("damaged.pdf");
+        sample_pdf(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let damaged = String::from_utf8_lossy(&bytes).replace("startxref\n", "startxref\n9");
+        std::fs::write(&path, damaged.as_bytes()).unwrap();
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, path.clone());
+        let _ = next(&w, |e| matches!(e, Event::Opened { doc: 1, .. }));
+        w.edit(1, Edit::Ink { page: 0, strokes: vec![vec![(50.0, 50.0), (120.0, 80.0)]], color: [0.2, 0.2, 0.2], width: 2.0 });
+        let _ = next(&w, |e| matches!(e, Event::Edited { doc: 1, .. }));
+
+        w.edit(1, Edit::Save);
+        let Event::DocReloaded { annots, file_size, .. } = next(&w, |e| matches!(e, Event::DocReloaded { doc: 1, .. })) else { unreachable!() };
+        assert_eq!(annots.len(), 1);
+        assert_eq!(file_size, std::fs::metadata(&path).unwrap().len());
+        let Event::Saved { result, .. } = next(&w, |e| matches!(e, Event::Saved { doc: 1, .. })) else { unreachable!() };
+        assert!(result.is_ok());
+        drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

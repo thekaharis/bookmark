@@ -58,7 +58,8 @@ pub struct RenderedPage {
 pub struct Doc {
     pub(crate) inner: PdfDocument,
     pub(crate) path: PathBuf,
-    file_size: u64,
+    pub(crate) file_size: u64,
+    pub(crate) stamp: Option<crate::fs_util::FileStamp>,
     /// Text layout of the page being selected, kept while a highlight is dragged.
     /// Recently used pages' structured text (see text.rs).
     pub(crate) stext: RefCell<Vec<(usize, TextPage)>>,
@@ -74,11 +75,16 @@ impl Doc {
         let path = path.as_ref();
         let s = path.to_str().context("path is not valid UTF-8")?;
         let inner = PdfDocument::open(s).with_context(|| format!("opening {}", path.display()))?;
-        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let stamp = crate::fs_util::FileStamp::of(path);
+        let file_size = stamp.map_or(0, |s| s.len);
         // Record edits so they can be undone.
         // SAFETY: valid document on this thread; enabling the journal only allocates.
         unsafe { mupdf_sys::pdf_enable_journal(crate::ffi::context(), crate::ffi::pdf(&inner)) };
-        Ok(Self { inner, path: path.to_path_buf(), file_size, stext: RefCell::new(Vec::new()), dirty: false, author: None })
+        Ok(Self { inner, path: path.to_path_buf(), file_size, stamp, stext: RefCell::new(Vec::new()), dirty: false, author: None })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn page_count(&self) -> Result<usize> {

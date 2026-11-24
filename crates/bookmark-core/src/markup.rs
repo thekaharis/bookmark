@@ -74,6 +74,16 @@ impl AnnotKind {
     }
 }
 
+/// Details about a completed [`Doc::save_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveReport {
+    /// True if the file was rewritten from scratch and reopened (so PDF object
+    /// IDs may have changed and the undo journal was reset).
+    pub rewritten: bool,
+    /// Size of the saved file on disk, in bytes.
+    pub file_size: u64,
+}
+
 /// Everything about a document's pages that the viewer needs up front.
 #[derive(Debug, Default)]
 pub struct PageInfo {
@@ -226,31 +236,78 @@ impl Doc {
 
     /// Save edits into the file itself. Appends an incremental update when
     /// possible (fast, original bytes untouched); otherwise rewrites the file
-    /// via a temporary copy and reopens it.
+    /// atomically via a temporary copy and reopens it.
     pub fn save(&mut self) -> Result<()> {
+        self.save_report().map(|_| ())
+    }
+
+    /// Like [`Doc::save`], returning whether the file was rewritten and its new size.
+    pub fn save_report(&mut self) -> Result<SaveReport> {
         let path = self.path.clone();
-        if path.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
+        if path.components().any(|c| Path::new(c.as_os_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))) {
             bail!("this file is inside an application bundle; use Save a copy");
         }
-        let target = path.to_str().context("path is not valid UTF-8")?;
+        let current = crate::fs_util::FileStamp::of(&path);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        if current.is_none() {
+            bail!("{name} was moved or deleted on disk; use Save a copy");
+        }
+        if self.stamp.is_some() && current != self.stamp {
+            bail!("{name} was modified outside Bookmark since it was opened; use Save a copy");
+        }
+        let target = crate::fs_util::resolve_target(&path);
         if self.inner.can_be_saved_incrementally() {
+            let target_str = target.to_str().context("path is not valid UTF-8")?;
             let mut opts = PdfWriteOptions::default();
             opts.set_incremental(true);
-            self.inner.save_with_options(target, opts).with_context(|| format!("saving {}", path.display()))?;
+            self.inner.save_with_options(target_str, opts).with_context(|| format!("saving {}", path.display()))?;
+            self.stamp = crate::fs_util::FileStamp::of(&path);
+            self.file_size = self.stamp.map_or(self.file_size, |s| s.len);
             self.dirty = false;
-            return Ok(());
+            return Ok(SaveReport { rewritten: false, file_size: self.file_size });
         }
-        let tmp = path.with_extension("bookmark-save.pdf");
-        self.save_copy(&tmp)?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-        let author = self.author.take();
-        *self = Doc::open(&path)?; // the old handle points at the replaced file (and starts clean)
-        self.author = author;
-        Ok(())
+        let tmp = crate::fs_util::TempFile::create_next_to(&target)?;
+        self.write_copy(tmp.path())?;
+        #[cfg(windows)]
+        {
+            // Release MuPDF's handle on `path` before replacing it on Windows.
+            let old = std::mem::replace(&mut self.inner, mupdf::pdf::PdfDocument::new());
+            drop(old);
+            if let Err(e) = tmp.persist(&target) {
+                if let Ok(mut restored) = Doc::open(&path) {
+                    restored.author = self.author.take();
+                    *self = restored;
+                }
+                return Err(e);
+            }
+        }
+        #[cfg(not(windows))]
+        tmp.persist(&target)?;
+
+        let author = self.author.clone();
+        match Doc::open(&path) {
+            Ok(mut reopened) => {
+                reopened.author = author;
+                *self = reopened;
+                Ok(SaveReport { rewritten: true, file_size: self.file_size })
+            }
+            Err(e) => {
+                self.stamp = crate::fs_util::FileStamp::of(&path);
+                Err(e)
+            }
+        }
     }
 
     /// Write the document, with edits, to `dst`. The open file is untouched.
+    /// Refuses to overwrite the currently open file (use [`Doc::save`] instead).
     pub fn save_copy(&self, dst: &Path) -> Result<()> {
+        if crate::fs_util::same_file(&self.path, dst) {
+            bail!("cannot save a copy over the currently open file; use Save instead");
+        }
+        crate::fs_util::atomic_write(dst, |tmp| self.write_copy(tmp))
+    }
+
+    fn write_copy(&self, dst: &Path) -> Result<()> {
         let mut opts = PdfWriteOptions::default();
         opts.set_compress(true).set_garbage_level(1);
         let dst_str = dst.to_str().context("path is not valid UTF-8")?;

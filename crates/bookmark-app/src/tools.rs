@@ -70,7 +70,7 @@ fn well(p: &Palette) -> Frame {
 }
 
 impl MergeDialog {
-    pub fn show(&mut self, ctx: &egui::Context, status: &Sender<String>) {
+    pub fn show(&mut self, ctx: &egui::Context, status: &Sender<String>, open_paths: &[&std::path::Path]) {
         if !self.open {
             return;
         }
@@ -141,12 +141,16 @@ impl MergeDialog {
                     if ui.add_enabled_ui(can_merge, |ui| widgets::button(ui, "Merge and save…", true)).inner.clicked()
                         && let Some(out) = pdf_dialog().set_file_name("merged.pdf").save_file()
                     {
-                        let files = files.clone();
-                        spawn_op(ui.ctx(), status, move || {
-                            let n = bookmark_core::merge(&files, &out)?;
-                            Ok(format!("Merged {} files · {n} pages → {}", files.len(), out.file_name().unwrap_or_default().to_string_lossy()))
-                        });
-                        close = true;
+                        if open_paths.iter().any(|p| bookmark_core::same_file(p, &out)) {
+                            let _ = status.send("Error: cannot overwrite an open document; close it or choose a different file".into());
+                        } else {
+                            let files = files.clone();
+                            spawn_op(ui.ctx(), status, move || {
+                                let n = bookmark_core::merge(&files, &out)?;
+                                Ok(format!("Merged {} files · {n} pages → {}", files.len(), out.file_name().unwrap_or_default().to_string_lossy()))
+                            });
+                            close = true;
+                        }
                     }
                     if widgets::button(ui, "Cancel", false).clicked() {
                         close = true;

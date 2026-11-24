@@ -40,8 +40,10 @@ pub fn merge(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<us
             .with_context(|| format!("copying pages from {}", input.display()))?;
     }
     let count = out.page_count()? as usize;
-    out.save_with_options(path_str(output.as_ref())?, write_options())
-        .context("saving merged PDF")?;
+    crate::fs_util::atomic_write(output.as_ref(), |tmp| {
+        out.save_with_options(path_str(tmp)?, write_options())
+            .context("saving merged PDF")
+    })?;
     Ok(count)
 }
 
@@ -58,19 +60,28 @@ pub fn split(
     let total = src.page_count()? as usize;
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("split");
 
-    let mut written = Vec::with_capacity(groups.len());
-    for (i, pages) in groups.iter().enumerate() {
+    // Validate every group before writing any file to disk.
+    for pages in groups {
+        if pages.is_empty() {
+            bail!("empty page group");
+        }
         if let Some(&bad) = pages.iter().find(|&&p| p >= total) {
             bail!("page {} is out of range (document has {total} pages)", bad + 1);
         }
+    }
+
+    let mut written = Vec::with_capacity(groups.len());
+    for (i, pages) in groups.iter().enumerate() {
         let mut out = PdfDocument::new();
         out.insert_pdf(
             &src,
             InsertPdfOptions { source_pages: PageSelection::Pages(pages.clone()), ..Default::default() },
         )?;
         let path = out_dir.as_ref().join(format!("{stem}-{}.pdf", i + 1));
-        out.save_with_options(path_str(&path)?, write_options())
-            .with_context(|| format!("saving {}", path.display()))?;
+        crate::fs_util::atomic_write(&path, |tmp| {
+            out.save_with_options(path_str(tmp)?, write_options())
+                .with_context(|| format!("saving {}", path.display()))
+        })?;
         written.push(path);
     }
     Ok(written)
@@ -115,7 +126,9 @@ pub fn parse_ranges(spec: &str, page_count: usize) -> Result<PageRanges> {
                 None => pages.push(page(item)?),
             }
         }
-        groups.push(pages);
+        if !pages.is_empty() {
+            groups.push(pages);
+        }
     }
     if groups.is_empty() {
         bail!("empty page range");
@@ -125,7 +138,28 @@ pub fn parse_ranges(spec: &str, page_count: usize) -> Result<PageRanges> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ranges;
+    use super::{merge, parse_ranges, split};
+
+    fn one_page_pdf(path: &std::path::Path) {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+        std::fs::write(path, out).unwrap();
+    }
 
     #[test]
     fn ranges() {
@@ -134,8 +168,41 @@ mod tests {
         assert_eq!(parse_ranges("8-end", 10).unwrap(), vec![vec![7, 8, 9]]);
         assert_eq!(parse_ranges("3-1", 10).unwrap(), vec![vec![2, 1, 0]]);
         assert_eq!(parse_ranges("each", 3).unwrap(), vec![vec![0], vec![1], vec![2]]);
+        assert_eq!(parse_ranges(", ; 1", 10).unwrap(), vec![vec![0]]);
+        assert!(parse_ranges(",", 10).is_err());
         assert!(parse_ranges("0", 10).is_err());
         assert!(parse_ranges("11", 10).is_err());
         assert!(parse_ranges("", 10).is_err());
+    }
+
+    #[test]
+    fn split_validates_all_groups_before_writing() {
+        let dir = std::env::temp_dir().join(format!("bookmark-ops-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("doc.pdf");
+        one_page_pdf(&src);
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let err = split(&src, &vec![vec![0], vec![5]], &out_dir);
+        assert!(err.is_err());
+        assert!(std::fs::read_dir(&out_dir).unwrap().next().is_none(), "no partial files written on error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_overwriting_input_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("bookmark-ops-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.pdf");
+        let b = dir.join("b.pdf");
+        one_page_pdf(&a);
+        one_page_pdf(&b);
+
+        assert_eq!(merge(&[&a, &b], &a).unwrap(), 2);
+        assert_eq!(crate::Doc::open(&a).unwrap().page_count().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

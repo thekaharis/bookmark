@@ -13,6 +13,7 @@ mod cache;
 mod doc;
 mod ffi;
 mod forms;
+mod fs_util;
 mod markup;
 pub mod ops;
 mod text;
@@ -21,6 +22,7 @@ pub use cache::{DEFAULT_CACHE_BYTES, set_thread_cache_limit};
 
 pub use doc::{Doc, Metadata, OutlineItem, PageSize, RenderedPage};
 pub use forms::{Field, FieldKind};
-pub use markup::{Annot, AnnotKind, PageInfo, Point, Quad};
+pub use fs_util::same_file;
+pub use markup::{Annot, AnnotKind, PageInfo, Point, Quad, SaveReport};
 pub use ops::{merge, parse_ranges, split, PageRanges};
 pub use text::{Hit, Snap, TextSelection};

@@ -33,6 +33,7 @@ const PAGE_INK: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1f);
 struct Editing {
     page: usize,
     id: i32,
+    rect: [f32; 4],
     text: String,
     original: String,
     multiline: bool,
@@ -104,6 +105,77 @@ impl Fill {
         self.focus.is_some()
     }
 
+    /// True if `doc` has typed text in the focused field that hasn't been sent
+    /// to the worker yet.
+    pub fn has_uncommitted(&self, doc: DocId) -> bool {
+        self.focus.is_some_and(|(d, _)| d == doc) && self.editing.as_ref().is_some_and(|e| e.text != e.original)
+    }
+
+    /// Commit any typed text without leaving the spotlight (e.g. for ⌘S while typing).
+    pub fn flush(&mut self) -> Option<(DocId, Edit)> {
+        let (doc, _) = self.focus?;
+        let e = self.editing.as_mut()?;
+        if e.text == e.original {
+            return None;
+        }
+        e.original = e.text.clone();
+        Some((doc, Edit::SetField { page: e.page, id: e.id, value: e.text.clone() }))
+    }
+
+    /// Commit any typed text if the focused field belongs to `doc`, keeping focus.
+    pub fn flush_for(&mut self, doc: DocId) -> Option<Edit> {
+        if self.focus.is_some_and(|(d, _)| d == doc) {
+            self.flush().map(|(_, e)| e)
+        } else {
+            None
+        }
+    }
+
+    /// Leave the spotlight immediately, optionally returning an edit for any
+    /// uncommitted text.
+    pub fn leave_now(&mut self, keep: bool) -> Option<(DocId, Edit)> {
+        let edit = if keep { self.flush() } else { None };
+        self.editing = None;
+        self.focus = None;
+        self.choosing = false;
+        self.glide = None;
+        self.drawn = None;
+        self.list_rect = None;
+        edit
+    }
+
+    /// Leave the spotlight if it belongs to `doc`, optionally returning any
+    /// uncommitted text edit.
+    pub fn leave_for(&mut self, doc: DocId, keep: bool) -> Option<Edit> {
+        if self.focus.is_some_and(|(d, _)| d == doc) {
+            self.leave_now(keep).map(|(_, e)| e)
+        } else {
+            None
+        }
+    }
+
+    /// After a full-rewrite save reopens `doc`, field xref IDs may have changed.
+    /// Re-bind an active focus to the matching field, or clear it if gone.
+    pub fn rebind_after_reload(&mut self, doc: DocId, fields: &[Field]) {
+        let Some((d, id)) = self.focus else { return };
+        if d != doc {
+            return;
+        }
+        if let Some(e) = &mut self.editing {
+            if fields.iter().any(|f| f.id == id && f.page == e.page && f.rect == e.rect) {
+                return;
+            }
+            if let Some(f) = fields.iter().find(|f| f.page == e.page && f.rect == e.rect) {
+                e.id = f.id;
+                self.focus = Some((doc, f.id));
+                return;
+            }
+            self.leave_now(false);
+        } else if !fields.iter().any(|f| f.id == id) {
+            self.leave_now(false);
+        }
+    }
+
     /// Tints, clicks, the spotlight and its editor, and keyboard navigation.
     /// `area` is the visible canvas.
     pub fn canvas(&mut self, ui: &mut Ui, area: Rect, pages: &[PageGeom], doc: DocId, fields: &[Field], p: &Palette) -> Vec<Request> {
@@ -170,7 +242,7 @@ impl Fill {
         self.choosing = false;
         self.focus = Some((doc, f.id));
         if let FieldKind::Text { multiline, .. } = f.kind {
-            self.editing = Some(Editing { page: f.page, id: f.id, text: f.value.clone(), original: f.value.clone(), multiline, grab: true });
+            self.editing = Some(Editing { page: f.page, id: f.id, rect: f.rect, text: f.value.clone(), original: f.value.clone(), multiline, grab: true });
         }
     }
 
@@ -567,5 +639,36 @@ mod tests {
         c.page = 1;
         let fields = [a, b, c];
         assert_eq!(reading_order(&fields).iter().map(|f| f.id).collect::<Vec<_>>(), [2, 1, 3]);
+    }
+
+    #[test]
+    fn flush_commits_without_losing_focus_and_rebinds_after_reload() {
+        let mut fill = Fill::default();
+        let mut out = Vec::new();
+        let mut f = field(6, FieldKind::Text { multiline: true, password: false }, "", None);
+        f.rect = [10.0, 20.0, 200.0, 80.0];
+
+        fill.click(&f, 7, &mut out);
+        assert!(!fill.has_uncommitted(7));
+        fill.type_text("Hello");
+        assert!(fill.has_uncommitted(7));
+
+        // ⌘S flushes the edit while keeping the field focused.
+        let Some((doc, Edit::SetField { id, value, .. })) = fill.flush() else { panic!("expected flushed edit") };
+        assert_eq!((doc, id, value.as_str()), (7, 6, "Hello"));
+        assert!(fill.active());
+        assert!(!fill.has_uncommitted(7));
+        assert!(fill.flush().is_none(), "second flush without new typing is a no-op");
+
+        // Full-rewrite save changes xref ID from 6 to 42; rebinding keeps edits targeting the new ID.
+        let mut reloaded = f.clone();
+        reloaded.id = 42;
+        fill.rebind_after_reload(7, &[reloaded]);
+        fill.type_text(" world");
+        assert!(fill.has_uncommitted(7));
+        let Some((doc, Edit::SetField { id, value, .. })) = fill.leave_now(true) else { panic!("expected final edit") };
+        assert_eq!((doc, id, value.as_str()), (7, 42, "Hello world"));
+        assert!(!fill.active());
+        assert!(!fill.has_uncommitted(7));
     }
 }

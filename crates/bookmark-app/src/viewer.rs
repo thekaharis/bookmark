@@ -491,9 +491,52 @@ impl Viewer {
         }
     }
 
-    /// Close a tab, asking first if it has unsaved highlights or drawings.
+    /// True if `tab` has unsaved worker edits or uncommitted text in a form field.
+    fn is_tab_dirty(&self, tab: &Tab) -> bool {
+        tab.edit.dirty || self.fill.has_uncommitted(tab.id)
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.tabs.iter().any(|t| self.is_tab_dirty(t))
+    }
+
+    /// Send any uncommitted form text to the worker without leaving the spotlight.
+    fn flush_fill(&mut self) -> Option<DocId> {
+        let (doc, edit) = self.fill.flush()?;
+        self.worker.edit(doc, edit);
+        Some(doc)
+    }
+
+    /// Send any uncommitted form text for `id` to the worker, keeping focus.
+    fn flush_fill_for(&mut self, id: DocId) -> bool {
+        if let Some(edit) = self.fill.flush_for(id) {
+            self.worker.edit(id, edit);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Leave the form spotlight, optionally committing any uncommitted text.
+    fn leave_fill(&mut self, keep: bool) -> Option<DocId> {
+        let (doc, edit) = self.fill.leave_now(keep)?;
+        self.worker.edit(doc, edit);
+        Some(doc)
+    }
+
+    /// Leave the form spotlight if it belongs to `id`, optionally committing text.
+    fn leave_fill_for(&mut self, id: DocId, keep: bool) -> bool {
+        if let Some(edit) = self.fill.leave_for(id, keep) {
+            self.worker.edit(id, edit);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close a tab, asking first if it has unsaved edits.
     fn request_close(&mut self, id: DocId) {
-        if self.tabs.iter().any(|t| t.id == id && t.edit.dirty) {
+        if self.tabs.iter().any(|t| t.id == id && self.is_tab_dirty(t)) {
             self.confirm = Some(Confirm::Close(id));
         } else {
             self.close_tab(id);
@@ -502,7 +545,7 @@ impl Viewer {
 
     /// Quit, asking first if anything is unsaved.
     fn request_quit(&mut self, ctx: &egui::Context) {
-        if self.tabs.iter().any(|t| t.edit.dirty) {
+        if self.any_dirty() {
             self.confirm = Some(Confirm::Quit);
         } else {
             self.quitting = true;
@@ -517,6 +560,7 @@ impl Viewer {
     /// Close without asking (unsaved changes are dropped).
     fn close_tab(&mut self, id: DocId) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        self.fill.leave_for(id, false);
         self.remember_tab(i);
         self.recent.save();
         self.worker.close(id);
@@ -619,6 +663,22 @@ impl Viewer {
                         t.scale = -1.0; // stale: re-render, keep showing the old pixels meanwhile
                     }
                 }
+                Event::DocReloaded { doc, annots, fields, file_size } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        t.annots = annots;
+                        t.fields = fields;
+                        if let DocState::Ready(d) = &mut t.state {
+                            d.meta.file_size = file_size;
+                        }
+                        if let Some((d, id)) = self.markup.selected
+                            && d == doc
+                            && !t.annots.iter().any(|a| a.id == id)
+                        {
+                            self.markup.selected = None;
+                        }
+                        self.fill.rebind_after_reload(doc, &t.fields);
+                    }
+                }
                 Event::Selection { request, selection } => self.markup.selection_arrived(request, selection),
                 Event::SearchHits { doc, generation, hits, searched, done } => {
                     self.search.arrived(doc, generation, hits, searched, done);
@@ -632,12 +692,20 @@ impl Viewer {
                         t.edit = state;
                     }
                 }
-                Event::Saved { doc, result, copy } => match (result, copy) {
+                Event::Saved { doc, result, copy, file_size } => match (result, copy) {
                     (Ok(()), Some(dst)) => self.toast(ctx, format!("Saved a copy as {}", tabs::file_name(&dst))),
                     (Ok(()), None) => {
+                        if let Some(sz) = file_size
+                            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc)
+                            && let DocState::Ready(d) = &mut t.state
+                        {
+                            d.meta.file_size = sz;
+                        }
                         if let Some(i) = self.close_after_save.iter().position(|&d| d == doc) {
                             self.close_after_save.remove(i);
-                            self.close_tab(doc);
+                            if !self.close_after_save.contains(&doc) {
+                                self.close_tab(doc);
+                            }
                         }
                         if let Some(waiting) = &mut self.quit_after_save {
                             waiting.retain(|&d| d != doc);
@@ -647,10 +715,12 @@ impl Viewer {
                             }
                         }
                     }
-                    (Err(e), _) => {
-                        // Don't close or quit on a failed save: the changes would be lost.
-                        self.close_after_save.retain(|&d| d != doc);
-                        self.quit_after_save = None;
+                    (Err(e), copy) => {
+                        // Don't close or quit if an in-place save failed: the changes would be lost.
+                        if copy.is_none() {
+                            self.close_after_save.retain(|&d| d != doc);
+                            self.quit_after_save = None;
+                        }
                         self.toast(ctx, format!("Error: couldn't save: {e}"));
                     }
                 },
@@ -707,18 +777,34 @@ impl Viewer {
             Cmd::Open => self.finder.show_scope(Scope::All, &self.recent, ctx),
             Cmd::Recent => self.finder.show_scope(Scope::Recent, &self.recent, ctx),
             Cmd::Browse => self.browse(),
-            Cmd::SaveCopy => self.save_copy(),
+            Cmd::SaveCopy => {
+                self.flush_fill();
+                self.save_copy();
+            }
             Cmd::Save | Cmd::SaveClose | Cmd::Abandon | Cmd::CloseTab | Cmd::Undo | Cmd::Redo => {
                 let Some(tab) = self.tab() else { return };
                 let (id, state) = (tab.id, tab.edit);
                 match cmd {
-                    Cmd::Save if state.dirty => self.save(id),
-                    Cmd::Save => self.toast(ctx, "No unsaved changes".into()),
-                    Cmd::SaveClose if state.dirty => {
-                        self.close_after_save.push(id);
-                        self.save(id);
+                    Cmd::Save => {
+                        let committed = self.flush_fill_for(id);
+                        if state.dirty || committed {
+                            self.save(id);
+                        } else {
+                            self.toast(ctx, "No unsaved changes".into());
+                        }
                     }
-                    Cmd::SaveClose | Cmd::Abandon => self.close_tab(id),
+                    Cmd::SaveClose => {
+                        let committed = self.leave_fill_for(id, true);
+                        if state.dirty || committed {
+                            if committed || !self.close_after_save.contains(&id) {
+                                self.close_after_save.push(id);
+                                self.save(id);
+                            }
+                        } else {
+                            self.close_tab(id);
+                        }
+                    }
+                    Cmd::Abandon => self.close_tab(id),
                     Cmd::CloseTab => self.request_close(id),
                     Cmd::Undo if state.can_undo => self.worker.edit(id, Edit::Undo),
                     Cmd::Redo if state.can_redo => self.worker.edit(id, Edit::Redo),
@@ -727,9 +813,18 @@ impl Viewer {
             }
             Cmd::Quit => self.request_quit(ctx),
             Cmd::ToolSelect => self.markup.tool = Tool::Select,
-            Cmd::ToolHighlight => self.markup.tool = Tool::Highlight,
-            Cmd::ToolPen => self.markup.tool = Tool::Pen,
-            Cmd::ToolEraser => self.markup.tool = Tool::Eraser,
+            Cmd::ToolHighlight => {
+                self.leave_fill(true);
+                self.markup.tool = Tool::Highlight;
+            }
+            Cmd::ToolPen => {
+                self.leave_fill(true);
+                self.markup.tool = Tool::Pen;
+            }
+            Cmd::ToolEraser => {
+                self.leave_fill(true);
+                self.markup.tool = Tool::Eraser;
+            }
             Cmd::ShowMarkup => {
                 self.sidebar_open = true;
                 self.side_tab = SideTab::Markup;
@@ -824,7 +919,11 @@ impl Viewer {
         let Some(tab) = self.tab() else { return };
         let stem = tab.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let id = tab.id;
-        if let Some(dst) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem} copy.pdf")).save_file() {
+        let mut dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem} copy.pdf"));
+        if let Some(dir) = tab.path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(dst) = dialog.save_file() {
             self.worker.edit(id, Edit::SaveCopy(dst));
         }
     }
@@ -910,20 +1009,31 @@ impl Viewer {
             ui.label(RichText::new("No document").color(p.faint));
             return;
         };
-        let Viewer { tabs, markup, worker, focus_filter, .. } = self;
+        let Viewer { tabs, markup, fill, worker, focus_filter, .. } = self;
         let tab = &mut tabs[i];
         if tab.doc().is_none() {
             return;
         }
         match side {
-            SideTab::Markup => match markup.sidebar(ui, p, tab.id, &tab.annots, tab.edit) {
-                Some(SidebarAction::Jump { page, top }) => {
-                    let y0 = tab.doc().and_then(|d| d.sizes.get(page)).map_or(0.0, |s| s.y0);
-                    tab.leap_to(page, Some((top - y0 - 24.0).max(0.0)));
+            SideTab::Markup => {
+                let mut edit_state = tab.edit;
+                edit_state.dirty |= fill.has_uncommitted(tab.id);
+                match markup.sidebar(ui, p, tab.id, &tab.annots, edit_state) {
+                    Some(SidebarAction::Jump { page, top }) => {
+                        let y0 = tab.doc().and_then(|d| d.sizes.get(page)).map_or(0.0, |s| s.y0);
+                        tab.leap_to(page, Some((top - y0 - 24.0).max(0.0)));
+                    }
+                    Some(SidebarAction::Edit(edit)) => {
+                        if matches!(edit, Edit::Save)
+                            && let Some(e) = fill.flush_for(tab.id)
+                        {
+                            worker.edit(tab.id, e);
+                        }
+                        worker.edit(tab.id, edit);
+                    }
+                    None => {}
                 }
-                Some(SidebarAction::Edit(edit)) => worker.edit(tab.id, edit),
-                None => {}
-            },
+            }
             SideTab::Contents => contents_ui(ui, p, tab, focus_filter),
             SideTab::Info => {
                 if info_ui(ui, p, tab, cached, tex_bytes, open_tabs) {
@@ -1051,6 +1161,10 @@ impl Viewer {
             // Forms are filled in with the Select tool (the others draw on the page).
             if markup.tool == Tool::Select {
                 requests.extend(fill.canvas(ui, ui.clip_rect(), &geoms, tab_id, fields, p));
+            } else if fill.active()
+                && let Some((doc, edit)) = fill.leave_now(true)
+            {
+                requests.push(Request::Edit(doc, edit));
             }
             (first, last, vp, requests)
         });
@@ -1423,7 +1537,7 @@ impl eframe::App for Viewer {
         }
         self.handle_input(&ctx);
         // The window's close button or ⌘Q: ask about unsaved changes first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tabs.iter().any(|t| t.edit.dirty) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.any_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
         }
@@ -1528,7 +1642,10 @@ impl eframe::App for Viewer {
             let doc = self.active_idx().and_then(|i| self.tabs[i].page_count().map(|n| (&self.tabs[i].path, n)));
             self.split.show(&ctx, &self.status_tx, doc);
         }
-        self.merge.show(&ctx, &self.status_tx);
+        if self.merge.open {
+            let open_now: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();
+            self.merge.show(&ctx, &self.status_tx, &open_now);
+        }
 
         self.fill.end_frame();
         if let Some(shot) = self.shot.take() {
@@ -1541,11 +1658,11 @@ impl Viewer {
     /// "Save changes?" before closing a tab or quitting with unsaved edits.
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(confirm) = &self.confirm else { return };
-        let dirty: Vec<DocId> = self.tabs.iter().filter(|t| t.edit.dirty).map(|t| t.id).collect();
+        let dirty: Vec<DocId> = self.tabs.iter().filter(|t| self.is_tab_dirty(t)).map(|t| t.id).collect();
         let (title, body, save_label, discard_label) = match confirm {
             Confirm::Close(id) => {
                 let name = self.tabs.iter().find(|t| t.id == *id).map(|t| t.name()).unwrap_or_default();
-                (format!("Save changes to {name}?"), "Your highlights and drawings will be lost if you don't save them.".to_owned(), "Save", "Don't save")
+                (format!("Save changes to {name}?"), "Your edits will be lost if you don't save them.".to_owned(), "Save", "Don't save")
             }
             Confirm::Quit => {
                 let n = dirty.len();
@@ -1588,15 +1705,24 @@ impl Viewer {
         match (self.confirm.take().unwrap(), choice) {
             (_, Choice::Cancel) => {}
             (Confirm::Close(id), Choice::Save) => {
-                self.close_after_save.push(id);
-                self.save(id);
+                let committed = self.leave_fill_for(id, true);
+                if committed || !self.close_after_save.contains(&id) {
+                    self.close_after_save.push(id);
+                    self.save(id);
+                }
             }
             (Confirm::Close(id), Choice::Discard) => self.close_tab(id),
             (Confirm::Quit, Choice::Save) => {
-                for &id in &dirty {
-                    self.save(id);
+                self.leave_fill(true);
+                if dirty.is_empty() {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    for &id in &dirty {
+                        self.save(id);
+                    }
+                    self.quit_after_save = Some(dirty);
                 }
-                self.quit_after_save = Some(dirty);
             }
             (Confirm::Quit, Choice::Discard) => {
                 self.quitting = true;
