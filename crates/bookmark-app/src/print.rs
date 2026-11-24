@@ -255,7 +255,7 @@ pub fn submit_print_job(pdf_path: &Path, options: &PrintOptions, job_title: &str
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             anyhow::bail!(if stderr.is_empty() { format!("lp exited with {}", out.status) } else { stderr });
         }
-        return Ok(friendly_status(pages, printer.as_deref()));
+        Ok(friendly_status(pages, printer.as_deref()))
     }
 
     #[cfg(windows)]
@@ -272,7 +272,7 @@ pub fn submit_print_job(pdf_path: &Path, options: &PrintOptions, job_title: &str
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             anyhow::bail!(if stderr.is_empty() { format!("PowerShell exited with {}", out.status) } else { stderr });
         }
-        return Ok(friendly_status(pages, printer.as_deref()));
+        Ok(friendly_status(pages, printer.as_deref()))
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -534,14 +534,14 @@ impl PrintDialog {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let clicked = ui.add_enabled_ui(valid, |ui| widgets::button(ui, "Print", true)).inner.clicked();
-                    if clicked || (enter && valid) {
-                        if let Ok(pages) = &parsed {
-                            let job_title = Path::new(&target.name)
-                                .file_stem()
-                                .map_or_else(|| target.name.clone(), |s| s.to_string_lossy().into_owned());
-                            request = Some(PrintRequest { pages: pages.clone(), options: self.options.clone(), job_title });
-                            close = true;
-                        }
+                    if (clicked || (enter && valid))
+                        && let Ok(pages) = &parsed
+                    {
+                        let job_title = Path::new(&target.name)
+                            .file_stem()
+                            .map_or_else(|| target.name.clone(), |s| s.to_string_lossy().into_owned());
+                        request = Some(PrintRequest { pages: pages.clone(), options: self.options.clone(), job_title });
+                        close = true;
                     }
                     if widgets::button(ui, "Cancel", false).clicked() {
                         close = true;

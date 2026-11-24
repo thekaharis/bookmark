@@ -130,12 +130,12 @@ fn run(cmd: Cmd, password: Option<&str>, out: &mut impl Write) -> Result<()> {
             if degrees % 90 != 0 {
                 bail!("--degrees must be a multiple of 90 (got {degrees})");
             }
-            let count = Doc::open(&file)?.page_count()?;
+            let count = Doc::open_with_password(&file, password)?.page_count()?;
             let pages: Option<Vec<usize>> = match pages {
                 Some(spec) => Some(parse_ranges(&spec, count)?.into_iter().flatten().collect()),
                 None => None,
             };
-            let changed = bookmark_core::ops::rotate(&file, pages.as_deref(), degrees, output.as_deref())?;
+            let changed = bookmark_core::rotate_with_password(&file, pages.as_deref(), degrees, output.as_deref(), password)?;
             let target = output.as_deref().unwrap_or(&file);
             writeln!(out, "rotated {changed} page(s) in {}", target.display())?;
         }

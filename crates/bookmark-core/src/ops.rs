@@ -113,11 +113,22 @@ pub fn split_with_password(
 /// saved in place, otherwise a copy is written atomically and `input` is left
 /// untouched. Returns how many pages actually changed.
 pub fn rotate(input: impl AsRef<Path>, pages: Option<&[usize]>, delta_deg: i32, output: Option<&Path>) -> Result<usize> {
+    rotate_with_password(input, pages, delta_deg, output, None)
+}
+
+/// Like [`rotate`], unlocking an encrypted input with `password`.
+pub fn rotate_with_password(
+    input: impl AsRef<Path>,
+    pages: Option<&[usize]>,
+    delta_deg: i32,
+    output: Option<&Path>,
+    password: Option<&str>,
+) -> Result<usize> {
     if delta_deg % 90 != 0 {
         bail!("rotation must be a multiple of 90 degrees (got {delta_deg})");
     }
     let input = input.as_ref();
-    let mut doc = crate::Doc::open(input).with_context(|| format!("opening {}", input.display()))?;
+    let mut doc = crate::Doc::open_with_password(input, password)?;
     let count = doc.page_count()?;
     let pages: Vec<usize> = match pages {
         Some(pages) => pages.to_vec(),

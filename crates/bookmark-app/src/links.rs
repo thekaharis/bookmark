@@ -83,7 +83,7 @@ pub fn open_external(url: &str) -> Result<(), String> {
 }
 
 /// The smallest link on `page` whose rectangle contains `pt` (page space).
-pub fn hit<'a>(links: &'a [Link], page: usize, (x, y): Point) -> Option<&'a Link> {
+pub fn hit(links: &[Link], page: usize, (x, y): Point) -> Option<&Link> {
     links
         .iter()
         .filter(|l| l.page == page && x >= l.rect[0] && x <= l.rect[2] && y >= l.rect[1] && y <= l.rect[3])

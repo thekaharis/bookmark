@@ -772,7 +772,7 @@ impl Viewer {
                         Err(e) => {
                             let _ = std::fs::remove_file(&dst);
                             let name = self.tabs.iter().find(|t| t.id == doc).map(|t| t.name());
-                            let what = name.map_or_else(|| "this document".to_owned(), |n| n);
+                            let what = name.unwrap_or_else(|| "this document".to_owned());
                             self.toast(ctx, format!("Error: couldn't prepare {what} for printing: {e}"));
                         }
                     }
@@ -1012,13 +1012,14 @@ impl Viewer {
     fn start_print(&mut self, request: PrintRequest) {
         let Some(tab) = self.tab() else { return };
         let id = tab.id;
+        let rotations = tab.doc().map_or_else(Vec::new, |d| d.pending_rotations());
         self.flush_fill_for(id);
 
         let request_id = self.next_print;
         self.next_print += 1;
         let dst = crate::print::temp_pdf_path(request_id);
         self.pending_prints.insert(request_id, (request.options, request.job_title));
-        self.worker.edit(id, Edit::ExportPrint { pages: request.pages, dst, request_id });
+        self.worker.edit(id, Edit::ExportPrint { pages: request.pages, rotations, dst, request_id });
     }
 
     /// Write the document, with any edits, to a new file.
@@ -1612,7 +1613,7 @@ impl Viewer {
 /// Outline tree. Returns an external URL the user asked to open, if any.
 fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut bool) -> Option<String> {
     let active = tab.active_outline();
-    let Some(doc) = tab.doc() else { return None };
+    let doc = tab.doc()?;
     if doc.outline.is_empty() {
         ui.add_space(12.0);
         ui.label(RichText::new("This document has no outline.").color(p.faint));
@@ -1635,7 +1636,7 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
     ui.add_space(4.0);
 
     let scroll_to_active = std::mem::take(&mut tab.tree_scroll_to);
-    let Some(doc) = tab.doc() else { return None };
+    let doc = tab.doc()?;
     let filter = tab.filter.trim().to_lowercase();
     let visible: Vec<usize> = if filter.is_empty() {
         (0..doc.outline.len()).filter(|&i| doc.ancestors(i).all(|a| tab.expanded.contains(&a))).collect()

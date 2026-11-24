@@ -53,9 +53,10 @@ pub enum Edit {
     Redo,
     Save,
     SaveCopy(PathBuf),
-    /// Write a print-ready copy (all pages when `pages` is `None`) to `dst`.
-    /// Running it here means every edit queued before it is already applied.
-    ExportPrint { pages: Option<Vec<usize>>, dst: PathBuf, request_id: u64 },
+    /// Write a print-ready copy (all pages when `pages` is `None`) to `dst`,
+    /// applying any viewer-only `rotations`. Running it here means every edit
+    /// queued before it is already applied.
+    ExportPrint { pages: Option<Vec<usize>>, rotations: Vec<(usize, i32)>, dst: PathBuf, request_id: u64 },
 }
 
 /// After any edit: what the UI shows about saving and undo.
@@ -405,8 +406,8 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
             let result = doc.save_copy(&dst).map_err(|e| format!("{e:#}"));
             return vec![Event::Saved { doc: id, copy: Some(dst), file_size: None, result }];
         }
-        Edit::ExportPrint { pages, dst, request_id } => {
-            let result = doc.export_for_print(pages.as_deref(), &dst).map_err(|e| format!("{e:#}"));
+        Edit::ExportPrint { pages, rotations, dst, request_id } => {
+            let result = doc.export_for_print_with_rotations(pages.as_deref(), &rotations, &dst).map_err(|e| format!("{e:#}"));
             let page_count = match &result {
                 Ok(n) => *n,
                 Err(_) => 0,
@@ -643,7 +644,7 @@ mod tests {
         let quad = [(70.0, 84.0), (320.0, 84.0), (70.0, 106.0), (320.0, 106.0)];
         w.edit(1, Edit::Highlight { page: 0, quads: vec![quad], color: [1.0, 0.86, 0.36] });
         let dst = dir.join("print.pdf");
-        w.edit(1, Edit::ExportPrint { pages: None, dst: dst.clone(), request_id: 7 });
+        w.edit(1, Edit::ExportPrint { pages: None, rotations: Vec::new(), dst: dst.clone(), request_id: 7 });
 
         let Event::PrintExported { request_id, page_count, result, .. } = next(&w, |e| matches!(e, Event::PrintExported { .. })) else { unreachable!() };
         assert_eq!((request_id, page_count), (7, 1));

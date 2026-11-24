@@ -23,10 +23,11 @@ cargo xtask icons      # re-render Bookmark.icns + icon-256.png after changing t
 
 ```bash
 target/release/bookmark path/to/file.pdf      # viewer
-target/release/bm info file.pdf               # metadata
+target/release/bm info file.pdf               # metadata (pass --password for encrypted PDFs)
 target/release/bm toc file.pdf                # chapters / outline
 target/release/bm merge -o out.pdf a.pdf b.pdf
 target/release/bm split file.pdf -r "1-3; 4; 5-end" -o outdir
+target/release/bm rotate file.pdf -d 90 -p "1-3" -o rotated.pdf
 target/release/bm bench file.pdf              # render every page, report timings
 ```
 
@@ -44,13 +45,14 @@ Bookmark is driven WordStar-style, so your hands never leave the keyboard. Hold 
 | `^Q I` · `^Q T` · `^Q P` | go to page · find in contents · back to previous position |
 | `^K 0–9` · `^Q 0–9` | set marker · jump to marker (saved per file) |
 | `^K O` `^K F` `^K S` `^K A` | find & open any PDF · recent files · save · save a copy |
-| `^K L` (⌘⌥O) | browse for a file in the system's file dialog |
+| `^K L` (⌘⌥O) · `^K P` (⌘P) | browse for a file · print |
 | `^K D` `^K Q` `^K X` | save & close · close without saving · quit |
 | `^K C` (⌘C) | copy the selected text |
 | `V` `H` `P` `E` · `^U` / ⌘Z · ⌘⇧Z | select / highlight / draw / erase tool · undo · redo |
 | `^K R` · `^K W` | merge PDFs · split pages |
 | `^N` `^P` | next / previous tab |
 | `^O =` `^O −` `^O 1` `^O W` `^O F` | zoom in / out / 100% / fit width / fit page |
+| `^O R` (⌘R) · `^O L` (⌘L) · `^O S` | rotate page CW / CCW (view) · apply rotation & save (`^O ]`/`^O [` for all pages) |
 | `^O B` `^O T` `^O C` `^O I` `^O D` | sidebar · tabs · contents · info · dark/light |
 | `^O P` · ⌘, | preferences |
 

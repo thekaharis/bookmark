@@ -133,3 +133,51 @@ fn rotation_survives_export() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn view_rotations_apply_to_print_copy_without_dirtying_doc() {
+    let dir = scratch("view-rotate");
+    let src = dir.join("src.pdf");
+    write_pdf(&src, &[("Page one", 0), ("Page two", 90)]);
+
+    let doc = Doc::open(&src).unwrap();
+    let dst_all = dir.join("all.pdf");
+    assert_eq!(doc.export_for_print_with_rotations(None, &[(0, 90), (1, 90)], &dst_all).unwrap(), 2);
+    assert!(!doc.is_dirty(), "view-rotated print must not dirty the open document");
+    assert_eq!(doc.page_rotation(0).unwrap(), 0, "open document rotation untouched");
+
+    let printed = Doc::open(&dst_all).unwrap();
+    assert_eq!(printed.page_rotation(0).unwrap(), 90);
+    assert_eq!(printed.page_rotation(1).unwrap(), 180);
+
+    // Subset export honours view rotations too (indexed by original page number).
+    let dst_sub = dir.join("sub.pdf");
+    assert_eq!(doc.export_for_print_with_rotations(Some(&[1]), &[(1, 270)], &dst_sub).unwrap(), 1);
+    assert_eq!(Doc::open(&dst_sub).unwrap().page_rotation(0).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encrypted_doc_exports_unencrypted_for_printing() {
+    let dir = scratch("encrypted");
+    let plain = dir.join("plain.pdf");
+    let locked = dir.join("locked.pdf");
+    write_pdf(&plain, &[("Secret page one", 0), ("Secret page two", 0)]);
+
+    let pdf = mupdf::pdf::PdfDocument::open(plain.to_str().unwrap()).unwrap();
+    let mut opts = mupdf::pdf::PdfWriteOptions::default();
+    opts.set_encryption(mupdf::pdf::Encryption::Aes256)
+        .set_user_password("secret")
+        .set_owner_password("owner");
+    pdf.save_with_options(locked.to_str().unwrap(), opts).unwrap();
+
+    let doc = Doc::open_with_password(&locked, Some("secret")).unwrap();
+    let dst = dir.join("print.pdf");
+    assert_eq!(doc.export_for_print(Some(&[1]), &dst).unwrap(), 1);
+
+    // The print copy opens without a password so spoolers can print it directly.
+    let printed = Doc::open(&dst).unwrap();
+    assert_eq!(printed.page_count().unwrap(), 1);
+    assert_eq!(printed.search_page(0, "Secret page two").unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

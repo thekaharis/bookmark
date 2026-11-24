@@ -28,6 +28,6 @@ pub use forms::{Field, FieldKind};
 pub use fs_util::same_file;
 pub use links::{Link, LinkTarget};
 pub use markup::{Annot, AnnotKind, PageInfo, Point, Quad, SaveReport};
-pub use ops::{merge, parse_ranges, rotate, split, split_with_password, PageRanges};
+pub use ops::{merge, parse_ranges, rotate, rotate_with_password, split, split_with_password, PageRanges};
 pub use rotate::normalize_rotation;
 pub use text::{Hit, Snap, TextSelection};

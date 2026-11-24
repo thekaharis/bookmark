@@ -58,8 +58,10 @@ crates/
 - Lazy page sizes for huge files: read `/MediaBox` from the page tree instead of loading each page (424 ms → ~50 ms).
 - [x] Text selection (across pages; word and line snapping) and copy.
 - [x] Search: streamed from the worker between renders, starting at the reading position; matches marked; next/previous.
-- Clickable links.
-- Password-protected PDFs (prompt, then `authenticate`).
+- [x] Clickable links (internal cross-references, TOC links and external URLs).
+- [x] Password-protected PDFs (prompt, then `authenticate`, preserving encryption on save).
+- [x] Printing (print dialog with printer discovery, page ranges, copies, duplex, orientation and fit-to-page).
+- [x] Page rotation (non-destructive view rotation and permanent undoable rotate-and-save).
 - [x] Remember last position per file; recent files.
 - [x] Dark mode page recolouring (lightness inverted, hue kept, mapped to the theme's paper and ink).
 - [x] Fit page zoom; adjustable page gap.
