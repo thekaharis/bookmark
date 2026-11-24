@@ -33,6 +33,8 @@ pub enum Icon {
     Eraser,
     Undo,
     Redo,
+    RotateCw,
+    RotateCcw,
     Gear,
     Palette,
     Reset,
@@ -166,6 +168,34 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             p.add(Shape::line(arc, stroke));
             line(&[at(flip(12.5), 9.5), at(flip(12.5), 12.5)]);
             line(&[at(flip(1.5), 7.5), at(flip(3.5), 9.8), at(flip(5.5), 7.5)]);
+        }
+        Icon::RotateCw | Icon::RotateCcw => {
+            // A circular arrow with a small gap at the top and an arrowhead in
+            // the direction of turn. RotateCcw is the mirror image.
+            let flip = |x: f32| if icon == Icon::RotateCcw { 16.0 - x } else { x };
+            let pt = |x: f32, y: f32| at(flip(x), y);
+            let r = 5.1;
+            let gap = 0.62;
+            let start = -PI / 2.0 + gap; // just clockwise of twelve o'clock
+            let sweep = TAU - 2.0 * gap;
+            let arc: Vec<Pos2> = (0..=20)
+                .map(|i| {
+                    let a = start + sweep * i as f32 / 20.0;
+                    pt(8.0 + r * a.cos(), 8.0 + r * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+
+            // Arrowhead at the arc's start, pointing along the tangent (clockwise).
+            let (sin, cos) = (start.sin(), start.cos());
+            let tip = (8.0 + r * cos, 8.0 + r * sin);
+            let tangent = (-sin, cos);
+            let back = 2.7;
+            let side = 1.5;
+            let base = (tip.0 - tangent.0 * back, tip.1 - tangent.1 * back);
+            let perp = (-tangent.1, tangent.0);
+            line(&[pt(tip.0, tip.1), pt(base.0 + perp.0 * side, base.1 + perp.1 * side)]);
+            line(&[pt(tip.0, tip.1), pt(base.0 - perp.0 * side, base.1 - perp.1 * side)]);
         }
         Icon::Gear => {
             // A cog: eight short teeth around a ring with a hole.

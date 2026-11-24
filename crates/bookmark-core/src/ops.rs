@@ -107,6 +107,42 @@ pub fn split_with_password(
     Ok(written)
 }
 
+/// Rotate pages of `input` clockwise by `delta_deg` (a multiple of 90).
+///
+/// `pages` is zero-based; `None` means every page. With no `output` the file is
+/// saved in place, otherwise a copy is written atomically and `input` is left
+/// untouched. Returns how many pages actually changed.
+pub fn rotate(input: impl AsRef<Path>, pages: Option<&[usize]>, delta_deg: i32, output: Option<&Path>) -> Result<usize> {
+    if delta_deg % 90 != 0 {
+        bail!("rotation must be a multiple of 90 degrees (got {delta_deg})");
+    }
+    let input = input.as_ref();
+    let mut doc = crate::Doc::open(input).with_context(|| format!("opening {}", input.display()))?;
+    let count = doc.page_count()?;
+    let pages: Vec<usize> = match pages {
+        Some(pages) => pages.to_vec(),
+        None => (0..count).collect(),
+    };
+    if let Some(&bad) = pages.iter().find(|&&page| page >= count) {
+        bail!("page {} is out of range (document has {count} pages)", bad + 1);
+    }
+    let changes: Vec<(usize, i32)> = pages.into_iter().map(|page| (page, delta_deg)).collect();
+    let changed = doc.rotate_pages(&changes)?.len();
+    if changed == 0 {
+        // A full turn: never rewrite the source, but still honour an explicit copy target.
+        if let Some(dst) = output.filter(|dst| !crate::fs_util::same_file(input, dst)) {
+            doc.save_copy(dst)?;
+        }
+        return Ok(0);
+    }
+    match output {
+        Some(dst) if crate::fs_util::same_file(input, dst) => doc.save()?,
+        Some(dst) => doc.save_copy(dst)?,
+        None => doc.save()?,
+    }
+    Ok(changed)
+}
+
 /// Parse a human page spec into groups of zero-based indices.
 ///
 /// Groups are separated by `;`, items within a group by `,`. Pages are one-based.

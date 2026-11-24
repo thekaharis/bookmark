@@ -97,6 +97,10 @@ pub struct PageGeom {
     /// Top-left of the page box in page space (`PageSize::x0/y0`).
     pub origin: Point,
     pub zoom: f32,
+    /// The PDF page's unrotated size (width, height), before view rotation.
+    pub base_size: (f32, f32),
+    /// Viewer-only rotation, clockwise, in `0 | 90 | 180 | 270`.
+    pub view_rotation: i32,
 }
 
 /// The page nearest a screen position (the one under it, or the closest
@@ -109,14 +113,33 @@ fn nearest_page(pages: &[PageGeom], pos: Pos2) -> Option<(usize, Point)> {
 impl PageGeom {
     pub fn to_page(&self, p: Pos2) -> Point {
         let p = self.rect.clamp(p); // drags that leave the page stay on its edge
-        (self.origin.0 + (p.x - self.rect.min.x) / self.zoom, self.origin.1 + (p.y - self.rect.min.y) / self.zoom)
+        let (sx, sy) = ((p.x - self.rect.min.x) / self.zoom, (p.y - self.rect.min.y) / self.zoom);
+        let (w, h) = self.base_size;
+        // Screen space is the base page rotated clockwise by `view_rotation`.
+        let (u, v) = match self.view_rotation.rem_euclid(360) {
+            90 => (sy, h - sx),
+            180 => (w - sx, h - sy),
+            270 => (w - sy, sx),
+            _ => (sx, sy),
+        };
+        (self.origin.0 + u, self.origin.1 + v)
     }
 
     fn to_screen(&self, (x, y): Point) -> Pos2 {
-        pos2(self.rect.min.x + (x - self.origin.0) * self.zoom, self.rect.min.y + (y - self.origin.1) * self.zoom)
+        let (u, v) = (x - self.origin.0, y - self.origin.1);
+        let (w, h) = self.base_size;
+        let (sx, sy) = match self.view_rotation.rem_euclid(360) {
+            90 => (h - v, u),
+            180 => (w - u, h - v),
+            270 => (v, w - u),
+            _ => (u, v),
+        };
+        pos2(self.rect.min.x + sx * self.zoom, self.rect.min.y + sy * self.zoom)
     }
 
     pub fn rect_to_screen(&self, r: [f32; 4]) -> Rect {
+        // View rotation keeps the two points opposite corners, so one
+        // `from_two_pos` gives the right normalised rectangle.
         Rect::from_two_pos(self.to_screen((r[0], r[1])), self.to_screen((r[2], r[3])))
     }
 }
@@ -641,6 +664,42 @@ mod tests {
         assert_eq!(simplify(&line, 0.35), vec![(0.0, 0.0), (100.0, 0.0)]);
         let corner = vec![(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 5.0), (10.0, 10.0)];
         assert_eq!(simplify(&corner, 0.35), vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]);
+    }
+
+    fn page_geom(view_rotation: i32) -> PageGeom {
+        let base = (600.0f32, 800.0f32);
+        let (w, h) = if view_rotation.rem_euclid(180) != 0 { (base.1, base.0) } else { base };
+        PageGeom {
+            page: 0,
+            rect: Rect::from_min_size(pos2(10.0, 20.0), vec2(w * 2.0, h * 2.0)),
+            origin: (0.0, 0.0),
+            zoom: 2.0,
+            base_size: base,
+            view_rotation,
+        }
+    }
+
+    #[test]
+    fn page_geom_round_trips_through_every_view_rotation() {
+        for rotation in [0, 90, 180, 270] {
+            let g = page_geom(rotation);
+            for p in [(0.0, 0.0), (600.0, 800.0), (123.0, 456.0), (0.0, 800.0), (600.0, 0.0)] {
+                let back = g.to_page(g.to_screen(p));
+                assert!((back.0 - p.0).abs() < 0.01 && (back.1 - p.1).abs() < 0.01, "rotation {rotation}: {p:?} came back as {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn view_rotation_maps_corners_clockwise() {
+        let g = page_geom(90);
+        // The page's top-left goes to the top-right of the displayed rectangle.
+        assert_eq!(g.to_screen((0.0, 0.0)), pos2(10.0 + 800.0 * 2.0, 20.0));
+        // A rectangle's width and height trade places.
+        let r = g.rect_to_screen([0.0, 0.0, 60.0, 40.0]);
+        assert!(r.min.x < r.max.x && r.min.y < r.max.y);
+        assert!((r.width() - 40.0 * 2.0).abs() < 0.01, "{r:?}");
+        assert!((r.height() - 60.0 * 2.0).abs() < 0.01, "{r:?}");
     }
 
     #[test]

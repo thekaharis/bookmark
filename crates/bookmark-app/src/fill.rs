@@ -583,7 +583,14 @@ mod tests {
         email.rect = [100.0, 140.0, 300.0, 160.0];
         far.rect = [100.0, 5000.0, 300.0, 5020.0]; // well below the visible area
         let fields = vec![name, email, far];
-        let page = PageGeom { page: 0, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(612.0, 6000.0)), origin: (0.0, 0.0), zoom: 1.0 };
+        let page = PageGeom {
+            page: 0,
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(612.0, 6000.0)),
+            origin: (0.0, 0.0),
+            zoom: 1.0,
+            base_size: (612.0, 6000.0),
+            view_rotation: 0,
+        };
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
 
         let (ctx, mut fill) = (Context::default(), Fill::default());

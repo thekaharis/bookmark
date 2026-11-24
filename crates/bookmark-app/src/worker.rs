@@ -20,8 +20,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use bookmark_core::{
-    Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, PasswordRequired, Point, Quad, Snap, TextSelection,
-    WrongPassword,
+    Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, PageSize, PasswordRequired, Point, Quad, Snap,
+    TextSelection, WrongPassword,
 };
 use eframe::egui;
 
@@ -36,6 +36,8 @@ pub struct Job {
     pub scale: f32,
     /// Recolour to these paper and ink colours (see [`recolor`]).
     pub recolor: Option<[[u8; 3]; 2]>,
+    /// Viewer-only clockwise rotation in `0 | 90 | 180 | 270` degrees.
+    pub rotation: i32,
 }
 
 pub enum Edit {
@@ -45,6 +47,8 @@ pub enum Edit {
     /// Fill in a form field: text, a dropdown choice, or a checkbox/radio state (`Off` clears).
     SetField { page: usize, id: i32, value: String },
     ResetForm,
+    /// Permanently rotate pages clockwise by the given degrees.
+    RotatePages(Vec<(usize, i32)>),
     Undo,
     Redo,
     Save,
@@ -71,10 +75,11 @@ pub enum Event {
     /// Ready to upload: built here so the UI thread never touches pixels.
     Rendered { job: Job, image: egui::ColorImage },
     RenderFailed { job: Job, error: String },
-    /// A page changed: its annotations, form fields and links now, and its pixels are stale.
-    PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link> },
+    /// A page changed: its annotations, form fields, links and size (after a
+    /// rotation) now, and its pixels are stale.
+    PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link>, size: PageSize },
     /// Document was rewritten and reopened on save: all annotation/field IDs were refreshed.
-    DocReloaded { doc: DocId, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link>, file_size: u64 },
+    DocReloaded { doc: DocId, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link>, sizes: Vec<PageSize>, file_size: u64 },
     /// Text between two points (for a highlight drag or a text selection), echoing the request.
     Selection { request: SelectRequest, selection: TextSelection },
     /// Search matches on some pages. `searched`: pages done so far; `done`: all of them.
@@ -333,7 +338,7 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             },
             Task::Render(job) => {
                 let Some(open) = docs.get(&job.doc) else { continue };
-                match open.doc.render(job.page, job.scale) {
+                match open.doc.render_rotated(job.page, job.scale, job.rotation) {
                     Ok(mut r) => {
                         if let Some([paper, ink]) = job.recolor {
                             recolor(&mut r.rgba, paper, ink);
@@ -370,6 +375,7 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
         Edit::Delete { page, id } => doc.delete_annot(page, id).map(|_| vec![page]),
         Edit::SetField { page, id, value } => doc.set_field(page, id, &value).map(|_| vec![page]),
         Edit::ResetForm => doc.reset_form(),
+        Edit::RotatePages(changes) => doc.rotate_pages(&changes),
         // Undo/redo move the touched pages between the two stacks.
         Edit::Undo => Ok(doc.undo().then(|| undo_pages.pop()).flatten().inspect(|p| redo_pages.push(p.clone())).unwrap_or_default()),
         Edit::Redo => Ok(doc.redo().then(|| redo_pages.pop()).flatten().inspect(|p| undo_pages.push(p.clone())).unwrap_or_default()),
@@ -382,7 +388,8 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
                         undo_pages.clear();
                         redo_pages.clear();
                         if let Ok(info) = doc.page_info() {
-                            out.push(Event::DocReloaded { doc: id, annots: info.annots, fields: info.fields, links: info.links, file_size: report.file_size });
+                            let sizes = info.sizes.clone();
+                            out.push(Event::DocReloaded { doc: id, annots: info.annots, fields: info.fields, links: info.links, sizes, file_size: report.file_size });
                         }
                     }
                     out.push(Event::Saved { doc: id, copy: None, file_size: Some(report.file_size), result: Ok(()) });
@@ -417,7 +424,10 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
     }
     let mut events: Vec<Event> = pages
         .into_iter()
-        .filter_map(|page| Some(Event::PageChanged { doc: id, page, annots: doc.annotations(page).ok()?, fields: doc.fields(page).ok()?, links: doc.links(page).ok()? }))
+        .filter_map(|page| {
+            let size = doc.page_size(page).ok()?;
+            Some(Event::PageChanged { doc: id, page, annots: doc.annotations(page).ok()?, fields: doc.fields(page).ok()?, links: doc.links(page).ok()?, size })
+        })
         .collect();
     events.push(Event::Edited { doc: id, state: edit_state(doc) });
     events
@@ -640,6 +650,38 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(Doc::open(&dst).unwrap().page_info().unwrap().annots.len(), 1, "the queued highlight is in the print copy");
         drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_pages_updates_sizes_and_is_undoable_through_the_worker() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rotate.pdf");
+        sample_pdf(&path);
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, path.clone());
+        let Event::Opened { info, .. } = next(&w, |e| matches!(e, Event::Opened { doc: 1, .. })) else { unreachable!() };
+        assert_eq!((info.sizes[0].width, info.sizes[0].height), (612.0, 792.0));
+
+        w.edit(1, Edit::RotatePages(vec![(0, 90)]));
+        let Event::PageChanged { size, .. } = next(&w, |e| matches!(e, Event::PageChanged { doc: 1, .. })) else { unreachable!() };
+        assert_eq!((size.width, size.height), (792.0, 612.0), "page space follows the rotation");
+        let Event::Edited { state, .. } = next(&w, |e| matches!(e, Event::Edited { doc: 1, .. })) else { unreachable!() };
+        assert!(state.dirty && state.can_undo);
+
+        w.edit(1, Edit::Undo);
+        let Event::PageChanged { size, .. } = next(&w, |e| matches!(e, Event::PageChanged { doc: 1, .. })) else { unreachable!() };
+        assert_eq!((size.width, size.height), (612.0, 792.0), "undo restores the page size");
+
+        w.edit(1, Edit::Redo);
+        w.edit(1, Edit::Save);
+        let Event::Saved { result, .. } = next(&w, |e| matches!(e, Event::Saved { doc: 1, .. })) else { unreachable!() };
+        assert!(result.is_ok());
+        drop(w);
+        assert_eq!(Doc::open(&path).unwrap().page_rotation(0).unwrap(), 90);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -39,6 +39,12 @@ const MAX_ZOOM: f32 = 8.0;
 
 /// A loaded document's static data plus its page layout.
 pub struct OpenDoc {
+    /// The PDF's own page sizes (rotation applied).
+    pub base_sizes: Vec<PageSize>,
+    /// Viewer-only rotation per page, clockwise, in `0 | 90 | 180 | 270`.
+    pub view_rotations: Vec<i32>,
+    /// Effective displayed sizes: `base_sizes` with each page's view rotation
+    /// applied (quarter turns swap width and height).
     pub sizes: Vec<PageSize>,
     pub outline: Vec<OutlineItem>,
     /// Parent index of each outline item, and whether it has children.
@@ -75,6 +81,8 @@ impl OpenDoc {
         let max_width = sizes.iter().map(|s| s.width).fold(0.0, f32::max);
         let max_height = sizes.iter().map(|s| s.height).fold(0.0, f32::max);
         Self {
+            base_sizes: sizes.clone(),
+            view_rotations: vec![0; sizes.len()],
             sizes,
             outline,
             parent,
@@ -88,6 +96,87 @@ impl OpenDoc {
             layout_zoom: 0.0,
             layout_gap: 0.0,
         }
+    }
+
+    /// Viewer-only rotation of `page`, clockwise.
+    pub fn view_rotation(&self, page: usize) -> i32 {
+        self.view_rotations.get(page).copied().unwrap_or(0)
+    }
+
+    /// Whether any page has a viewer-only rotation.
+    pub fn has_view_rotation(&self) -> bool {
+        self.view_rotations.iter().any(|&r| r.rem_euclid(360) != 0)
+    }
+
+    /// Every page with a viewer-only rotation, for turning them into a real edit.
+    pub fn pending_rotations(&self) -> Vec<(usize, i32)> {
+        self.view_rotations.iter().copied().enumerate().filter(|&(_, deg)| deg.rem_euclid(360) != 0).collect()
+    }
+
+    /// Rotate one page's view clockwise by `delta` degrees.
+    pub fn rotate_view_page(&mut self, page: usize, delta: i32) {
+        if page >= self.view_rotations.len() {
+            return;
+        }
+        self.view_rotations[page] = (self.view_rotations[page] + delta).rem_euclid(360);
+        self.sizes[page] = effective_size(self.base_sizes[page], self.view_rotations[page]);
+        self.recompute_max();
+        self.layout_zoom = 0.0; // Tab::layout re-anchors and lays out again
+    }
+
+    /// Rotate every page's view clockwise by `delta` degrees.
+    pub fn rotate_view_all(&mut self, delta: i32) {
+        for (i, rot) in self.view_rotations.iter_mut().enumerate() {
+            *rot = (*rot + delta).rem_euclid(360);
+            self.sizes[i] = effective_size(self.base_sizes[i], *rot);
+        }
+        self.recompute_max();
+        self.layout_zoom = 0.0;
+    }
+
+    /// Drop every viewer-only rotation, showing the PDF's own pages again.
+    pub fn reset_view_rotation(&mut self) {
+        self.view_rotations.iter_mut().for_each(|r| *r = 0);
+        self.sizes.clone_from(&self.base_sizes);
+        self.recompute_max();
+        self.layout_zoom = 0.0;
+    }
+
+    /// A page changed in the PDF (e.g. it was rotated for real): update its base
+    /// size, and with it the effective displayed size and the layout.
+    pub fn set_base_size(&mut self, page: usize, size: PageSize) {
+        if page >= self.base_sizes.len() || self.base_sizes[page] == size {
+            return;
+        }
+        self.base_sizes[page] = size;
+        self.sizes[page] = effective_size(size, self.view_rotations[page]);
+        self.recompute_max();
+        self.layout_zoom = 0.0;
+    }
+
+    /// Replace all base sizes (after a full rewrite and reopen).
+    pub fn set_base_sizes(&mut self, sizes: Vec<PageSize>) {
+        if sizes.len() != self.base_sizes.len() {
+            self.base_sizes = sizes;
+            self.view_rotations.resize(self.base_sizes.len(), 0);
+            self.sizes = self
+                .base_sizes
+                .iter()
+                .zip(&self.view_rotations)
+                .map(|(&size, &rotation)| effective_size(size, rotation))
+                .collect();
+        } else {
+            for (page, size) in sizes.into_iter().enumerate() {
+                self.set_base_size(page, size);
+            }
+        }
+        self.recompute_max();
+        self.layout_zoom = 0.0;
+    }
+
+    fn recompute_max(&mut self) {
+        self.max_width = self.sizes.iter().map(|s| s.width).fold(0.0, f32::max);
+        self.max_height = self.sizes.iter().map(|s| s.height).fold(0.0, f32::max);
     }
 
     pub fn relayout(&mut self, zoom: f32, gap: f32) {
@@ -118,14 +207,25 @@ impl OpenDoc {
     }
 }
 
+/// A page's displayed size: quarter turns swap width and height.
+fn effective_size(size: PageSize, rotation: i32) -> PageSize {
+    if rotation.rem_euclid(180) != 0 { PageSize { width: size.height, height: size.width, ..size } } else { size }
+}
+
 /// The page at the top of a view scrolled to `scroll_y`, and the offset into it in points.
 fn position_in(doc: &OpenDoc, scroll_y: f32) -> Option<Pos> {
+    position_at(doc, scroll_y, doc.layout_zoom)
+}
+
+/// As [`position_in`], but with an explicit zoom: for re-anchoring after a
+/// rotation invalidated `layout_zoom` while the page tops are still valid.
+fn position_at(doc: &OpenDoc, scroll_y: f32, zoom: f32) -> Option<Pos> {
     if doc.tops.is_empty() {
         return None;
     }
     let y = scroll_y + JUMP_INSET;
     let page = doc.page_at(y);
-    Some((page, ((y - doc.tops[page]) / doc.layout_zoom).max(0.0)))
+    Some((page, ((y - doc.tops[page]) / zoom.max(1e-6)).max(0.0)))
 }
 
 #[allow(clippy::large_enum_variant)] // one per tab; boxing buys nothing
@@ -220,6 +320,13 @@ impl Tab {
         }
     }
 
+    pub fn doc_mut(&mut self) -> Option<&mut OpenDoc> {
+        match &mut self.state {
+            DocState::Ready(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> String {
         file_name(&self.path)
     }
@@ -245,16 +352,25 @@ impl Tab {
             Fit::Width => Some(fit_w),
             Fit::Page => Some(fit_w.min((size.y - FIT_PAGE_MARGIN) / doc.max_height)),
         };
+        let mut fit_zoom_changed = false;
         if let Some(z) = z.map(|z| z.clamp(MIN_ZOOM, MAX_FIT_ZOOM))
             && (z - self.zoom).abs() > 1e-3
         {
             self.pending_scroll.get_or_insert(vec2(0.0, self.scroll.y * z / self.zoom));
             self.zoom = z;
+            fit_zoom_changed = true;
         }
         if doc.layout_zoom != self.zoom || doc.layout_gap != gap {
             // A new gap (same zoom) moves every page: stay on the same spot of the same page.
-            // (Zoom changes keep their place through `pending_scroll`.)
-            let anchor = (doc.layout_zoom == self.zoom && self.pending_jump.is_none()).then(|| position_in(doc, self.scroll.y)).flatten();
+            // Zoom changes keep their place through `pending_scroll`.
+            // `layout_zoom == 0` means a page size changed under us (rotation); the
+            // tops are still from the last layout at this zoom, so use them to
+            // re-anchor rather than letting the viewport jump.
+            let anchor = if self.pending_jump.is_none() && !fit_zoom_changed && (doc.layout_zoom == self.zoom || doc.layout_zoom == 0.0) {
+                if doc.layout_zoom == 0.0 { position_at(doc, self.scroll.y, self.zoom) } else { position_in(doc, self.scroll.y) }
+            } else {
+                None
+            };
             doc.relayout(self.zoom, gap);
             if let Some((page, off)) = anchor {
                 self.pending_jump = Some((page, Some(off)));
@@ -582,6 +698,49 @@ mod tests {
         assert!(t.go_back());
         assert_eq!(t.pending_jump.map(|j| j.0), Some(4));
         assert!(!t.go_back());
+    }
+
+    #[test]
+    fn view_rotation_swaps_dimensions_and_can_be_reset() {
+        let mut t = tab_at(7);
+        t.fit = Fit::None;
+        let before = t.position().unwrap();
+        let doc = t.doc_mut().unwrap();
+        assert_eq!((doc.sizes[7].width, doc.sizes[7].height), (600.0, 800.0));
+
+        doc.rotate_view_page(7, 90);
+        assert_eq!((doc.base_sizes[7].width, doc.base_sizes[7].height), (600.0, 800.0), "the PDF's own size is untouched");
+        assert_eq!((doc.sizes[7].width, doc.sizes[7].height), (800.0, 600.0), "a quarter turn swaps the displayed size");
+        assert_eq!(doc.view_rotation(7), 90);
+        assert!(doc.has_view_rotation());
+        assert_eq!(doc.pending_rotations(), vec![(7, 90)]);
+
+        // The layout that follows re-anchors to the page being read.
+        t.layout(vec2(900.0, 700.0), 16.0);
+        t.scroll = t.pending_scroll.take().expect("re-anchored after rotation");
+        let after = t.position().unwrap();
+        assert_eq!(after.0, before.0);
+        assert!((after.1 - before.1).abs() < 0.01, "{after:?} vs {before:?}");
+
+        t.doc_mut().unwrap().reset_view_rotation();
+        let doc = t.doc().unwrap();
+        assert_eq!((doc.sizes[7].width, doc.sizes[7].height), (600.0, 800.0));
+        assert!(!doc.has_view_rotation());
+        assert!(doc.pending_rotations().is_empty());
+    }
+
+    #[test]
+    fn rotating_all_pages_and_updating_a_base_size() {
+        let mut t = tab_at(0);
+        let doc = t.doc_mut().unwrap();
+        doc.rotate_view_all(-90);
+        assert!(doc.view_rotations.iter().all(|&r| r == 270));
+        assert_eq!((doc.sizes[3].width, doc.sizes[3].height), (800.0, 600.0));
+
+        // A permanent PDF rotation updates the base size; the view rotation stacks on it.
+        doc.set_base_size(3, PageSize { width: 700.0, height: 900.0, x0: 0.0, y0: 0.0 });
+        assert_eq!((doc.sizes[3].width, doc.sizes[3].height), (900.0, 700.0));
+        assert_eq!(doc.base_sizes[3].width, 700.0);
     }
 }
 

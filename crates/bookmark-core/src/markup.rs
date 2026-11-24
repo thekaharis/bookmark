@@ -219,6 +219,8 @@ impl Doc {
             return false;
         }
         unsafe { pdf_undo(ffi::context(), ffi::pdf(&self.inner)) };
+        // Undoing a page rotation moves page space: never reuse stale text coordinates.
+        self.stext.borrow_mut().clear();
         self.dirty = true;
         true
     }
@@ -228,6 +230,8 @@ impl Doc {
             return false;
         }
         unsafe { pdf_redo(ffi::context(), ffi::pdf(&self.inner)) };
+        // As for undo: a rotation changes page space, so structured text is stale.
+        self.stext.borrow_mut().clear();
         self.dirty = true;
         true
     }

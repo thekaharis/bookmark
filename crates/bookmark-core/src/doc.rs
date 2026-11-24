@@ -205,16 +205,20 @@ impl Doc {
         let mut pix = Pixmap::new_with_rect(&Colorspace::device_rgb(), page.bounds()?.transform(&ctm).round(), true)?;
         pix.clear_with(255)?;
         page.run(&Device::from_pixmap(&pix)?, &ctm)?; // the device is closed when dropped here
-
-        let (width, height) = (pix.width(), pix.height());
-        let row = width as usize * 4;
-        let stride = pix.stride() as usize;
-        let samples = pix.samples();
-        let rgba = if stride == row {
-            samples[..row * height as usize].to_vec()
-        } else {
-            samples.chunks(stride).flat_map(|r| &r[..row]).copied().collect()
-        };
-        Ok(RenderedPage { width, height, rgba })
+        Ok(rendered_page(&pix))
     }
+}
+
+/// Copy a pixmap's tightly packed RGBA samples into a [`RenderedPage`].
+pub(crate) fn rendered_page(pix: &Pixmap) -> RenderedPage {
+    let (width, height) = (pix.width(), pix.height());
+    let row = width as usize * 4;
+    let stride = pix.stride() as usize;
+    let samples = pix.samples();
+    let rgba = if stride == row {
+        samples[..row * height as usize].to_vec()
+    } else {
+        samples.chunks(stride).flat_map(|r| &r[..row]).copied().collect()
+    };
+    RenderedPage { width, height, rgba }
 }

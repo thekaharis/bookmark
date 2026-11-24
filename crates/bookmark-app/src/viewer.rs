@@ -61,6 +61,7 @@ struct PageTex {
     tex: TextureHandle,
     scale: f32,
     recolor: Option<[[u8; 3]; 2]>,
+    rotation: i32,
     bytes: usize,
 }
 
@@ -658,15 +659,16 @@ impl Viewer {
                             t.tex.set(image, TextureOptions::LINEAR);
                             t.scale = job.scale;
                             t.recolor = job.recolor;
+                            t.rotation = job.rotation;
                             t.bytes = bytes;
                         }
                         None => {
                             let tex = ctx.load_texture(format!("page-{}", job.page), image, TextureOptions::LINEAR);
-                            self.textures.insert(job.page, PageTex { tex, scale: job.scale, recolor: job.recolor, bytes });
+                            self.textures.insert(job.page, PageTex { tex, scale: job.scale, recolor: job.recolor, rotation: job.rotation, bytes });
                         }
                     }
                 }
-                Event::PageChanged { doc, page, annots, fields, links } => {
+                Event::PageChanged { doc, page, annots, fields, links, size } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         t.annots.retain(|a| a.page != page);
                         t.annots.extend(annots);
@@ -674,6 +676,10 @@ impl Viewer {
                         t.fields.extend(fields);
                         t.links.retain(|l| l.page != page);
                         t.links.extend(links);
+                        // A permanent rotation changed this page's size (and page space).
+                        if let DocState::Ready(d) = &mut t.state {
+                            d.set_base_size(page, size);
+                        }
                     }
                     if self.textures_for == Some(doc)
                         && let Some(t) = self.textures.get_mut(&page)
@@ -681,13 +687,14 @@ impl Viewer {
                         t.scale = -1.0; // stale: re-render, keep showing the old pixels meanwhile
                     }
                 }
-                Event::DocReloaded { doc, annots, fields, links, file_size } => {
+                Event::DocReloaded { doc, annots, fields, links, sizes, file_size } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
                         t.annots = annots;
                         t.fields = fields;
                         t.links = links;
                         if let DocState::Ready(d) = &mut t.state {
                             d.meta.file_size = file_size;
+                            d.set_base_sizes(sizes);
                         }
                         if let Some((d, id)) = self.markup.selected
                             && d == doc
@@ -926,6 +933,36 @@ impl Viewer {
                     }
                 }
             }
+            Cmd::RotateCw | Cmd::RotateCcw | Cmd::RotateAllCw | Cmd::RotateAllCcw => {
+                let delta = if matches!(cmd, Cmd::RotateCw | Cmd::RotateAllCw) { 90 } else { -90 };
+                let all = matches!(cmd, Cmd::RotateAllCw | Cmd::RotateAllCcw);
+                let Some(tab) = self.tab_mut() else { return };
+                let page = tab.current_page;
+                if let Some(doc) = tab.doc_mut() {
+                    if all {
+                        doc.rotate_view_all(delta);
+                    } else {
+                        doc.rotate_view_page(page, delta);
+                    }
+                }
+            }
+            Cmd::SaveRotation => {
+                let Some(i) = self.active_idx() else { return };
+                let id = self.tabs[i].id;
+                self.flush_fill_for(id);
+                let changes = self.tabs[i].doc().map(|d| d.pending_rotations()).unwrap_or_default();
+                if changes.is_empty() {
+                    self.toast(ctx, "No view rotation to save — rotate a page first".into());
+                    return;
+                }
+                // Drop the viewer-only rotation, then make it a real (undoable)
+                // PDF edit and save it.
+                if let Some(doc) = self.tabs[i].doc_mut() {
+                    doc.reset_view_rotation();
+                }
+                self.worker.edit(id, Edit::RotatePages(changes));
+                self.worker.edit(id, Edit::Save);
+            }
             _ => {
                 let msg = self.tab_mut().and_then(|tab| tab_command(tab, cmd, line, h));
                 if let Some(m) = msg {
@@ -1108,8 +1145,42 @@ impl Viewer {
             }
             SideTab::Contents => external = contents_ui(ui, p, tab, focus_filter),
             SideTab::Info => {
-                if info_ui(ui, p, tab, cached, tex_bytes, open_tabs) {
-                    worker.edit(tab.id, Edit::ResetForm);
+                for action in info_ui(ui, p, tab, cached, tex_bytes, open_tabs) {
+                    match action {
+                        InfoAction::ResetForm => worker.edit(tab.id, Edit::ResetForm),
+                        InfoAction::Rotate(delta) => {
+                            let page = tab.current_page;
+                            if let Some(doc) = tab.doc_mut() {
+                                doc.rotate_view_page(page, delta);
+                            }
+                        }
+                        InfoAction::RotateAll(delta) => {
+                            if let Some(doc) = tab.doc_mut() {
+                                doc.rotate_view_all(delta);
+                            }
+                        }
+                        InfoAction::ResetRotation => {
+                            if let Some(doc) = tab.doc_mut() {
+                                doc.reset_view_rotation();
+                            }
+                        }
+                        InfoAction::ApplyRotation | InfoAction::SaveRotation => {
+                            let save = matches!(action, InfoAction::SaveRotation);
+                            if let Some(e) = fill.flush_for(tab.id) {
+                                worker.edit(tab.id, e);
+                            }
+                            if let Some(doc) = tab.doc_mut() {
+                                let changes = doc.pending_rotations();
+                                if !changes.is_empty() {
+                                    doc.reset_view_rotation();
+                                    worker.edit(tab.id, Edit::RotatePages(changes));
+                                    if save {
+                                        worker.edit(tab.id, Edit::Save);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1324,7 +1395,15 @@ impl Viewer {
                         marker_badge(painter, badge, d, p);
                     }
                 }
-                geoms.push(PageGeom { page: i, rect, origin: (s.x0, s.y0), zoom });
+                let base = doc.base_sizes[i];
+                geoms.push(PageGeom {
+                    page: i,
+                    rect,
+                    origin: (base.x0, base.y0),
+                    zoom,
+                    base_size: (base.width, base.height),
+                    view_rotation: doc.view_rotation(i),
+                });
             }
             // Highlight / draw / erase / select on the visible pages.
             let mut requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, tab_links, !fill.active(), p);
@@ -1378,8 +1457,12 @@ impl Viewer {
         let jobs: Vec<Job> = order
             .into_iter()
             .filter(|pg| !tab.failed_pages.contains(pg))
-            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg), recolor })
-            .filter(|job| textures.get(&job.page).is_none_or(|t| (t.scale - job.scale).abs() >= 0.01 || t.recolor != job.recolor))
+            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg), recolor, rotation: doc.view_rotation(pg) })
+            .filter(|job| {
+                textures
+                    .get(&job.page)
+                    .is_none_or(|t| (t.scale - job.scale).abs() >= 0.01 || t.recolor != job.recolor || t.rotation != job.rotation)
+            })
             .collect();
         *idle = jobs.is_empty();
         worker.want(jobs);
@@ -1467,6 +1550,16 @@ impl Viewer {
                         );
                         button(ui, Icon::Plus, "Zoom in", Cmd::ZoomIn, false);
                         button(ui, Icon::FitWidth, "Fit width", Cmd::FitWidth, tab.fit == Fit::Width);
+                        widgets::vsep(ui);
+                        button(ui, Icon::RotateCcw, "Rotate page counter-clockwise", Cmd::RotateCcw, false);
+                        button(ui, Icon::RotateCw, "Rotate page clockwise", Cmd::RotateCw, false);
+                        if tab.doc().is_some_and(|d| d.has_view_rotation()) {
+                            widgets::vsep(ui);
+                            let tip = format!("Apply view rotation to PDF and save  {}", keys::hint(Cmd::SaveRotation));
+                            if widgets::small_button(ui, "Save rot.", true).on_hover_text(tip).clicked() {
+                                clicked = Some(Cmd::SaveRotation);
+                            }
+                        }
                     });
                 });
             });
@@ -1612,10 +1705,24 @@ fn contents_ui(ui: &mut egui::Ui, p: &Palette, tab: &mut Tab, focus_filter: &mut
     open
 }
 
-/// Returns true when "Reset form" was clicked.
-fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: usize, open_tabs: usize) -> bool {
-    let mut reset = false;
-    let Some(doc) = tab.doc() else { return false };
+/// What the Info sidebar asks the viewer to do.
+#[derive(Clone, Copy)]
+enum InfoAction {
+    ResetForm,
+    /// Rotate the current page's view by these clockwise degrees.
+    Rotate(i32),
+    /// Rotate every page's view by these clockwise degrees.
+    RotateAll(i32),
+    ResetRotation,
+    /// Apply the pending view rotation to the PDF as an undoable edit.
+    ApplyRotation,
+    /// Apply it and save.
+    SaveRotation,
+}
+
+fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: usize, open_tabs: usize) -> Vec<InfoAction> {
+    let mut actions = Vec::new();
+    let Some(doc) = tab.doc() else { return actions };
     let m = &doc.meta;
     let size = doc.sizes.first().map(|s| {
         format!("{:.0} × {:.0} pt  ·  {:.0} × {:.0} mm", s.width, s.height, s.width / 72.0 * 25.4, s.height / 72.0 * 25.4)
@@ -1661,7 +1768,54 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
             section(ui, "Form", &[("Fields", &format!("{} fields · {filled} filled", fillable.len()))]);
             ui.add_space(6.0);
             let undo = keys::primary(Cmd::Undo).map(|k| format!(" (undo with {k})")).unwrap_or_default();
-            reset = widgets::small_button(ui, "Reset form", false).on_hover_text(format!("Clear every field{undo}")).clicked();
+            if widgets::small_button(ui, "Reset form", false).on_hover_text(format!("Clear every field{undo}")).clicked() {
+                actions.push(InfoAction::ResetForm);
+            }
+        }
+
+        // Rotation: viewer-only first, then turning it into a real PDF edit.
+        ui.add_space(14.0);
+        ui.label(RichText::new("ROTATION").font(theme::medium(10.5)).color(p.faint));
+        ui.add_space(4.0);
+        let rotation = doc.view_rotation(tab.current_page);
+        let state = if rotation == 0 { "upright".to_owned() } else { format!("{rotation}° clockwise") };
+        ui.label(RichText::new(format!("Page {} · {state}", tab.current_page + 1)).font(theme::mono(11.0)).color(p.muted));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Page").font(theme::mono(11.0)).color(p.muted));
+            if widgets::icon_button(ui, Icon::RotateCcw, &format!("Rotate page counter-clockwise  {}", keys::hint(Cmd::RotateCcw))).clicked() {
+                actions.push(InfoAction::Rotate(-90));
+            }
+            if widgets::icon_button(ui, Icon::RotateCw, &format!("Rotate page clockwise  {}", keys::hint(Cmd::RotateCw))).clicked() {
+                actions.push(InfoAction::Rotate(90));
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("All").font(theme::mono(11.0)).color(p.muted));
+            if widgets::icon_button(ui, Icon::RotateCcw, &format!("Rotate all pages counter-clockwise  {}", keys::hint(Cmd::RotateAllCcw))).clicked() {
+                actions.push(InfoAction::RotateAll(-90));
+            }
+            if widgets::icon_button(ui, Icon::RotateCw, &format!("Rotate all pages clockwise  {}", keys::hint(Cmd::RotateAllCw))).clicked() {
+                actions.push(InfoAction::RotateAll(90));
+            }
+        });
+        if doc.has_view_rotation() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::small_button(ui, "Reset", false).on_hover_text("Show the PDF's own orientation again").clicked() {
+                    actions.push(InfoAction::ResetRotation);
+                }
+                if widgets::small_button(ui, "Apply", false)
+                    .on_hover_text("Make the rotation a real PDF edit (undoable), without saving yet")
+                    .clicked()
+                {
+                    actions.push(InfoAction::ApplyRotation);
+                }
+                if widgets::small_button(ui, "Apply & save", true).on_hover_text(format!("Apply rotation & save  {}", keys::hint(Cmd::SaveRotation))).clicked() {
+                    actions.push(InfoAction::SaveRotation);
+                }
+            });
         }
 
         section(ui, "History", &[("Created", &created), ("Modified", &modified), ("Creator", &m.creator), ("Producer", &m.producer)]);
@@ -1681,7 +1835,7 @@ fn info_ui(ui: &mut egui::Ui, p: &Palette, tab: &Tab, cached: usize, tex_bytes: 
         section(ui, "Memory", &[("Rendered pages held", &held), ("Open tabs", &tabs_note)]);
         ui.add_space(12.0);
     });
-    reset
+    actions
 }
 
 impl eframe::App for Viewer {
