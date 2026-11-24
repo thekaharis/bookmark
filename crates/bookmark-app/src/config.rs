@@ -35,6 +35,7 @@ pub struct Settings {
     pub view: View,
     pub markup: MarkupPrefs,
     pub files: Files,
+    pub updates: Updates,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,6 +189,19 @@ impl Default for Files {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// Check GitHub for a newer Bookmark release when the app starts.
+    pub check_on_startup: bool,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self { check_on_startup: true }
+    }
+}
+
 /// Comments for a fresh `settings.toml`, by key path.
 const DOCS: &[(&str, &str)] = &[
     ("appearance", "How Bookmark looks. Your own themes go in the \"themes\" folder next to this file."),
@@ -214,6 +228,8 @@ const DOCS: &[(&str, &str)] = &[
     ("files.restore_position", "Reopen documents at the page you left them"),
     ("files.reopen_tabs", "Reopen the documents that were open when you quit"),
     ("files.recent_limit", "How many recent files to remember"),
+    ("updates", "Updates"),
+    ("updates.check_on_startup", "Check GitHub for a newer Bookmark release when the app starts"),
 ];
 
 impl Settings {

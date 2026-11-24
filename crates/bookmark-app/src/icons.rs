@@ -38,6 +38,7 @@ pub enum Icon {
     Gear,
     Palette,
     Reset,
+    Update,
 }
 
 pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
@@ -250,6 +251,12 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             p.add(Shape::line(arc, stroke));
             p.circle_filled(at(8.0, 10.1), 1.1 * u, color);
             line(&[at(8.0, 10.8), at(8.0, 12.2)]);
+        }
+        Icon::Update => {
+            // Downward arrow into a tray.
+            line(&[at(8.0, 2.5), at(8.0, 10.0)]);
+            line(&[at(5.0, 7.2), at(8.0, 10.2), at(11.0, 7.2)]);
+            line(&[at(3.0, 11.0), at(3.0, 13.5), at(13.0, 13.5), at(13.0, 11.0)]);
         }
     }
 }

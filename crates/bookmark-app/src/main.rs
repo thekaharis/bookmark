@@ -18,6 +18,7 @@ mod search;
 mod tabs;
 mod theme;
 mod tools;
+mod updater;
 mod viewer;
 mod widgets;
 mod worker;

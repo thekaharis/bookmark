@@ -62,6 +62,46 @@ pub fn small_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     button_sized(ui, label, primary, 26.0, 10.0)
 }
 
+/// Accent-tinted pill button for the title bar's update indicator.
+/// Never takes keyboard focus (`Sense::CLICK`), matching Bookmark's other chrome.
+pub fn update_button(ui: &mut Ui, label: &str, spinning: bool, tip: &str) -> Response {
+    let p = theme::palette(ui.ctx());
+    let font = theme::medium(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let icon_w = 13.0;
+    let gap = 6.0;
+    let pad = 9.0;
+    let size = vec2(pad + icon_w + gap + galley.size().x + pad, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK);
+    let resp = if resp.hovered() && !tip.is_empty() { resp.on_hover_text(tip) } else { resp };
+    let enabled = ui.is_enabled();
+    let resp = resp.on_hover_cursor(if enabled && !spinning { CursorIcon::PointingHand } else { CursorIcon::Default });
+    if ui.is_rect_visible(rect) {
+        let bg = if spinning {
+            p.accent.gamma_multiply(0.14)
+        } else if resp.is_pointer_button_down_on() && enabled {
+            p.accent.gamma_multiply(0.32)
+        } else if resp.hovered() && enabled {
+            p.accent.gamma_multiply(0.24)
+        } else {
+            p.accent.gamma_multiply(0.16)
+        };
+        let stroke = Stroke::new(1.0, p.accent.gamma_multiply(if resp.hovered() && enabled { 0.65 } else { 0.42 }));
+        ui.painter().rect(rect, p.r(RADIUS_CTRL), bg, stroke, StrokeKind::Inside);
+        let icon_center = egui::pos2(rect.min.x + pad + icon_w / 2.0, rect.center().y);
+        if spinning {
+            let t = ui.input(|i| i.time);
+            icons::spinner(ui.painter(), icon_center, 5.2, t, p.accent);
+            ui.ctx().request_repaint();
+        } else {
+            icons::paint(ui.painter(), Icon::Update, icons::square(icon_center, icon_w), p.accent);
+        }
+        let text_pos = egui::pos2(rect.min.x + pad + icon_w + gap, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(text_pos, galley, p.text);
+    }
+    resp
+}
+
 /// `pad`: horizontal padding on each side. Text is always 12 pt.
 fn button_sized(ui: &mut Ui, label: &str, primary: bool, height: f32, pad: f32) -> Response {
     let p = theme::palette(ui.ctx());
@@ -332,7 +372,10 @@ mod tests {
         let frame = |events: Vec<Event>| {
             let mut clicked = false;
             let input = RawInput { events, screen_rect: Some(screen), ..Default::default() };
-            let mut full = ctx.run_ui(input, |ui| clicked = icon_button(ui, Icon::Sidebar, "Toggle sidebar").clicked());
+            let mut full = ctx.run_ui(input, |ui| {
+                clicked |= icon_button(ui, Icon::Sidebar, "Toggle sidebar").clicked();
+                clicked |= update_button(ui, "Update available", false, "Bookmark 0.2.0").clicked();
+            });
             full.textures_delta.clear();
             clicked
         };

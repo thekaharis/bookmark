@@ -44,6 +44,7 @@ use crate::recent::RecentStore;
 use crate::tabs::{self, DocState, Fit, OpenDoc, Tab, TabAction};
 use crate::theme::{self, GUTTER, Palette, RADIUS_PAGE, RADIUS_PANE, TITLEBAR_H, TRAFFIC_LIGHTS_W};
 use crate::tools::{MergeDialog, SplitDialog};
+use crate::updater::{self, UpdateNotice, UpdateState, Updater};
 use crate::widgets::{self, TREE_ROW_H, TreeRow, cmd_button, icon_button};
 use crate::worker::{DocId, Edit, Event, Job, Worker};
 
@@ -95,6 +96,7 @@ pub enum SideTab {
 enum Confirm {
     Close(DocId),
     Quit,
+    Update,
 }
 
 struct Toast {
@@ -148,9 +150,13 @@ pub struct Viewer {
     close_after_save: Vec<DocId>,
     /// Quit once these documents have saved.
     quit_after_save: Option<Vec<DocId>>,
+    /// Apply the staged update and relaunch when `quit_after_save` finishes.
+    restart_on_quit: bool,
     /// Closing for real: don't ask again.
     quitting: bool,
     fill_shot_done: bool,
+
+    updater: Updater,
 
     cfg: Config,
     /// Pings when a config file changes on disk.
@@ -209,8 +215,10 @@ impl Viewer {
             confirm: None,
             close_after_save: Vec::new(),
             quit_after_save: None,
+            restart_on_quit: false,
             quitting: false,
             fill_shot_done: false,
+            updater: Updater::new(),
             cfg,
             cfg_watch,
             prefs: Prefs::default(),
@@ -245,6 +253,9 @@ impl Viewer {
             }
         } else {
             v.open_paths(initial);
+        }
+        if v.cfg.settings.updates.check_on_startup && v.shot.is_none() {
+            v.updater.check_in_background(ctx);
         }
         v
     }
@@ -369,6 +380,11 @@ impl Viewer {
                     self.recent.save();
                 }
                 Change::Edit(target) => self.edit_config_file(ctx, target),
+                Change::CheckUpdates => self.updater.check_now(ctx),
+                Change::InstallUpdate => {
+                    self.prefs.open = false;
+                    self.trigger_update(ctx);
+                }
             }
             self.unsaved.since = now;
         }
@@ -563,6 +579,43 @@ impl Viewer {
         }
     }
 
+    /// Download the available release, or restart if it's already staged.
+    fn trigger_update(&mut self, ctx: &egui::Context) {
+        match self.updater.state() {
+            UpdateState::Available(_) => {
+                if let Some(msg) = self.updater.start_update(ctx) {
+                    self.toast(ctx, msg);
+                }
+            }
+            UpdateState::ReadyToRestart { .. } => self.request_update_restart(ctx),
+            _ => {}
+        }
+    }
+
+    /// Restart to apply the staged update, asking about unsaved edits first.
+    fn request_update_restart(&mut self, ctx: &egui::Context) {
+        if self.any_dirty() {
+            self.confirm = Some(Confirm::Update);
+        } else {
+            self.finish_update_restart(ctx);
+        }
+    }
+
+    /// Hand the staged update off to the swap-and-relaunch helper and close.
+    fn finish_update_restart(&mut self, ctx: &egui::Context) {
+        let open_files: Vec<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        match self.updater.apply_and_relaunch(&open_files) {
+            Ok(()) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.restart_on_quit = false;
+                self.toast(ctx, format!("Error: couldn't install update: {e:#}"));
+            }
+        }
+    }
+
     fn save(&self, id: DocId) {
         self.worker.edit(id, Edit::Save);
     }
@@ -736,8 +789,13 @@ impl Viewer {
                         if let Some(waiting) = &mut self.quit_after_save {
                             waiting.retain(|&d| d != doc);
                             if waiting.is_empty() {
-                                self.quitting = true;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                self.quit_after_save = None;
+                                if self.restart_on_quit {
+                                    self.finish_update_restart(ctx);
+                                } else {
+                                    self.quitting = true;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
                             }
                         }
                     }
@@ -746,6 +804,7 @@ impl Viewer {
                         if copy.is_none() {
                             self.close_after_save.retain(|&d| d != doc);
                             self.quit_after_save = None;
+                            self.restart_on_quit = false;
                         }
                         self.toast(ctx, format!("Error: couldn't save: {e}"));
                     }
@@ -788,6 +847,12 @@ impl Viewer {
         }
         while let Ok(msg) = self.status_rx.try_recv() {
             self.toast(ctx, msg);
+        }
+        if let Some(notice) = self.updater.poll() {
+            match notice {
+                UpdateNotice::ReadyToRestart => self.request_update_restart(ctx),
+                UpdateNotice::Failed(err) => self.toast(ctx, format!("Error: couldn't update: {err}")),
+            }
         }
 
         let title = self.tab().map_or_else(|| "Bookmark".to_owned(), |t| format!("{} — Bookmark", t.name()));
@@ -1052,6 +1117,7 @@ impl Viewer {
 
         // Buttons run the same commands as their keyboard shortcuts.
         let mut clicked = None;
+        let mut update_clicked = false;
         let mut button = |ui: &mut egui::Ui, icon, label, cmd| {
             if cmd_button(ui, icon, label, cmd, false).clicked() {
                 clicked = Some(cmd);
@@ -1074,12 +1140,49 @@ impl Viewer {
                 ui.add_enabled_ui(has_doc, |ui| button(ui, Icon::Split, "Split…", Cmd::Split));
                 button(ui, Icon::Merge, "Merge…", Cmd::Merge);
                 button(ui, Icon::Open, "Open…", Cmd::Open);
+                if self.update_pill(ui) {
+                    update_clicked = true;
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.breadcrumb(ui, p));
             });
         });
         if let Some(cmd) = clicked {
             self.execute(&ctx, cmd);
         }
+        if update_clicked {
+            self.trigger_update(&ctx);
+        }
+    }
+
+    /// Compact "Update available" button in the title bar; hidden when up to date.
+    fn update_pill(&self, ui: &mut egui::Ui) -> bool {
+        let (label, spinning, tip, clickable) = match self.updater.state() {
+            UpdateState::Available(rel) => {
+                let current = updater::current_version_str();
+                let action = if rel.asset.is_some() { "Click to download and update" } else { "Click to open the release page" };
+                let tip = format!("Bookmark {} is available (you have {current})\n{action}", rel.version);
+                ("Update available".to_owned(), false, tip, true)
+            }
+            UpdateState::Downloading { release, downloaded, total } => {
+                let label = match updater::progress_pct(*downloaded, *total) {
+                    Some(pct) => format!("Updating {pct}%…"),
+                    None => "Updating…".to_owned(),
+                };
+                (label, true, format!("Downloading Bookmark {}…", release.version), false)
+            }
+            UpdateState::Installing { release } => ("Installing…".to_owned(), true, format!("Preparing Bookmark {}…", release.version), false),
+            UpdateState::ReadyToRestart { release, .. } => (
+                "Restart to update".to_owned(),
+                false,
+                format!("Bookmark {} is ready. Click to restart and install.", release.version),
+                true,
+            ),
+            UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate | UpdateState::Error(_) => return false,
+        };
+        ui.add_space(4.0);
+        let resp = widgets::update_button(ui, &label, spinning, &tip);
+        ui.add_space(4.0);
+        clickable && resp.clicked()
     }
 
     fn breadcrumb(&self, ui: &mut egui::Ui, p: &Palette) {
@@ -1973,7 +2076,7 @@ impl eframe::App for Viewer {
             self.help_open = help_modal(&ctx, &p);
         }
         if self.prefs.open {
-            let changes = self.prefs.show(&ctx, &mut self.cfg, self.recent.entries.len());
+            let changes = self.prefs.show(&ctx, &mut self.cfg, self.recent.entries.len(), self.updater.state());
             self.prefs_changed(&ctx, changes);
             if !self.prefs.open {
                 self.save_config(&ctx, true); // closing Preferences writes everything
@@ -2033,6 +2136,12 @@ impl Viewer {
                 let what = if n == 1 { "1 document has".to_owned() } else { format!("{n} documents have") };
                 (format!("{what} unsaved changes"), "Save them before quitting?".to_owned(), "Save & quit", "Quit without saving")
             }
+            Confirm::Update => {
+                let n = dirty.len();
+                let what = if n == 1 { "1 document has".to_owned() } else { format!("{n} documents have") };
+                let ver = self.updater.state().release().map(|r| format!("Bookmark {} is ready to install. ", r.version)).unwrap_or_default();
+                (format!("{what} unsaved changes"), format!("{ver}Save them before restarting?"), "Save & restart", "Restart without saving")
+            }
         };
         #[derive(PartialEq)]
         enum Choice {
@@ -2091,6 +2200,21 @@ impl Viewer {
             (Confirm::Quit, Choice::Discard) => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            (Confirm::Update, Choice::Save) => {
+                self.leave_fill(true);
+                if dirty.is_empty() {
+                    self.finish_update_restart(ctx);
+                } else {
+                    for &id in &dirty {
+                        self.save(id);
+                    }
+                    self.restart_on_quit = true;
+                    self.quit_after_save = Some(dirty);
+                }
+            }
+            (Confirm::Update, Choice::Discard) => {
+                self.finish_update_restart(ctx);
             }
         }
     }

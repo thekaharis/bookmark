@@ -26,6 +26,7 @@ use crate::icons::{self, Icon};
 use crate::keys::{COMMANDS, Chord, Cmd, Group, Keymap, Seq, Then, key_cap};
 use crate::markup::{HIGHLIGHTS, INKS, WIDTHS, color32};
 use crate::theme::{self, Palette, SLOTS, ThemeSpec};
+use crate::updater::{self, UpdateState};
 use crate::widgets;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -36,10 +37,19 @@ pub enum Section {
     Markup,
     Files,
     Shortcuts,
+    Updates,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [Section::Appearance, Section::Themes, Section::Viewing, Section::Markup, Section::Files, Section::Shortcuts];
+    const ALL: [Section; 7] = [
+        Section::Appearance,
+        Section::Themes,
+        Section::Viewing,
+        Section::Markup,
+        Section::Files,
+        Section::Shortcuts,
+        Section::Updates,
+    ];
 
     fn title(self) -> &'static str {
         match self {
@@ -49,6 +59,7 @@ impl Section {
             Section::Markup => "Markup",
             Section::Files => "Files",
             Section::Shortcuts => "Shortcuts",
+            Section::Updates => "Updates",
         }
     }
 
@@ -60,6 +71,7 @@ impl Section {
             Section::Markup => Icon::Pen,
             Section::Files => Icon::Open,
             Section::Shortcuts => Icon::Keyboard,
+            Section::Updates => Icon::Update,
         }
     }
 
@@ -79,6 +91,8 @@ pub enum Change {
     Themes,
     ClearRecent,
     Edit(Target),
+    CheckUpdates,
+    InstallUpdate,
 }
 
 /// A config file or folder to open in another app.
@@ -140,7 +154,7 @@ impl Prefs {
         self.section = s;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, cfg: &mut Config, recent_count: usize) -> Vec<Change> {
+    pub fn show(&mut self, ctx: &egui::Context, cfg: &mut Config, recent_count: usize, update_state: &UpdateState) -> Vec<Change> {
         let mut out = Vec::new();
         if !self.open {
             self.recording = None;
@@ -195,6 +209,7 @@ impl Prefs {
                         Section::Markup => markup(ui, &p, cfg, &mut out),
                         Section::Files => self.files(ui, &p, cfg, &mut out, recent_count, now),
                         Section::Shortcuts => self.shortcuts(ui, &p, cfg, &mut out, now),
+                        Section::Updates => updates(ui, &p, cfg, update_state, &mut out),
                     }
                     ui.add_space(12.0);
                 });
@@ -851,6 +866,61 @@ fn markup(ui: &mut Ui, p: &Palette, cfg: &mut Config, out: &mut Vec<Change>) {
     }
 }
 
+fn updates(ui: &mut Ui, p: &Palette, cfg: &mut Config, state: &UpdateState, out: &mut Vec<Change>) {
+    let mut changed = false;
+    let current = updater::current_version_str();
+    group(ui, p, "Bookmark", |r| {
+        let subtitle = match state {
+            UpdateState::Idle => format!("Installed version {current}"),
+            UpdateState::Checking => "Checking GitHub for a newer release…".to_owned(),
+            UpdateState::UpToDate => format!("Bookmark {current} is up to date"),
+            UpdateState::Available(rel) => format!("Bookmark {} is available (you have {current})", rel.version),
+            UpdateState::Downloading { release, downloaded, total } => {
+                if let Some(pct) = updater::progress_pct(*downloaded, *total) {
+                    format!("Downloading Bookmark {} ({pct}%)…", release.version)
+                } else {
+                    format!("Downloading Bookmark {}…", release.version)
+                }
+            }
+            UpdateState::Installing { release } => format!("Preparing Bookmark {}…", release.version),
+            UpdateState::ReadyToRestart { release, .. } => format!("Bookmark {} is ready to install", release.version),
+            UpdateState::Error(e) => format!("Couldn't check for updates: {e}"),
+        };
+        r.row(&format!("Version {current}"), Some(&subtitle), |ui| {
+            match state {
+                UpdateState::Available(rel) => {
+                    let label = if rel.asset.is_some() { "Update now" } else { "Open release" };
+                    if widgets::small_button(ui, label, true).clicked() {
+                        out.push(Change::InstallUpdate);
+                    }
+                }
+                UpdateState::ReadyToRestart { .. } => {
+                    if widgets::small_button(ui, "Restart to update", true).clicked() {
+                        out.push(Change::InstallUpdate);
+                    }
+                }
+                UpdateState::Downloading { .. } | UpdateState::Installing { .. } => {
+                    ui.add_enabled_ui(false, |ui| widgets::small_button(ui, "Updating…", false));
+                }
+                UpdateState::Checking => {
+                    ui.add_enabled_ui(false, |ui| widgets::small_button(ui, "Checking…", false));
+                }
+                UpdateState::Idle | UpdateState::UpToDate | UpdateState::Error(_) => {
+                    if widgets::small_button(ui, "Check now", false).clicked() {
+                        out.push(Change::CheckUpdates);
+                    }
+                }
+            }
+        });
+        r.row("Check on startup", Some("Look for a newer release on GitHub when Bookmark opens"), |ui| {
+            changed |= widgets::toggle(ui, &mut cfg.settings.updates.check_on_startup);
+        });
+    });
+    if changed {
+        out.push(Change::Settings);
+    }
+}
+
 // ------------------------------------------------------------------ form layout
 
 const RADIUS_ROW: u8 = 6;
@@ -1150,7 +1220,7 @@ mod tests {
             for _ in 0..2 {
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))), ..Default::default() };
                 let mut full = ctx.run_ui(input, |ui| {
-                    let changes = prefs.show(ui.ctx(), &mut cfg, 3);
+                    let changes = prefs.show(ui.ctx(), &mut cfg, 3, &UpdateState::Idle);
                     assert!(changes.is_empty(), "{s:?}: drawing alone changes nothing: {changes:?}");
                 });
                 full.textures_delta.clear();
