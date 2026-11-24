@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "bookmark-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bookmark-core",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "bookmark-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bookmark-core",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "bookmark-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "mupdf",
@@ -3572,7 +3572,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "resvg",
