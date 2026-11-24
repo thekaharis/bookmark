@@ -24,6 +24,7 @@ pub enum Icon {
     Theme,
     Close,
     Document,
+    Lock,
     Keyboard,
     Pointer,
     Marker,
@@ -197,6 +198,19 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             line(&[at(10.0, 1.5), at(10.0, 4.0), at(12.5, 4.0)]);
             line(&[at(6.0, 8.0), at(10.0, 8.0)]);
             line(&[at(6.0, 10.5), at(10.0, 10.5)]);
+        }
+        Icon::Lock => {
+            // A padlock: rounded body, a half-circle shackle and a keyhole.
+            p.rect_stroke(Rect::from_min_max(at(3.5, 7.0), at(12.5, 14.0)), 1.5 * u, stroke, StrokeKind::Middle);
+            let arc: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let a = PI + PI * i as f32 / 14.0;
+                    at(8.0 + 2.6 * a.cos(), 7.0 + 2.6 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+            p.circle_filled(at(8.0, 10.1), 1.1 * u, color);
+            line(&[at(8.0, 10.8), at(8.0, 12.2)]);
         }
     }
 }

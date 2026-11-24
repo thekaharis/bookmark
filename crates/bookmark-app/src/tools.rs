@@ -166,7 +166,13 @@ impl MergeDialog {
 }
 
 impl SplitDialog {
-    pub fn show(&mut self, ctx: &egui::Context, status: &Sender<String>, doc: Option<(&PathBuf, usize)>) {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        status: &Sender<String>,
+        doc: Option<(&PathBuf, usize)>,
+        password: Option<&str>,
+    ) {
         let Some((path, page_count)) = doc else {
             self.open = false;
             return;
@@ -174,6 +180,7 @@ impl SplitDialog {
         if !self.open {
             return;
         }
+        let password = password.map(str::to_owned);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let subtitle = format!("{name} · {page_count} pages");
         let ranges = &mut self.ranges;
@@ -233,7 +240,7 @@ impl SplitDialog {
                 {
                     let path = path.clone();
                     spawn_op(ui.ctx(), status, move || {
-                        let written = bookmark_core::split(&path, &groups, &dir)?;
+                        let written = bookmark_core::split_with_password(&path, &groups, &dir, password.as_deref())?;
                         Ok(format!("Wrote {} file(s) to {}", written.len(), dir.display()))
                     });
                     close = true;

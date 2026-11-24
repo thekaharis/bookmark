@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use bookmark_core::{DEFAULT_CACHE_BYTES, Doc, merge, parse_ranges, split};
+use bookmark_core::{DEFAULT_CACHE_BYTES, Doc, merge, parse_ranges, split_with_password};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "bm", version, about = "Bookmark PDF tools")]
 struct Cli {
+    /// Password for an encrypted PDF.
+    #[arg(long, global = true)]
+    password: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -59,17 +62,18 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    match run(Cli::parse().cmd, &mut io::stdout().lock()) {
+    let cli = Cli::parse();
+    match run(cli.cmd, cli.password.as_deref(), &mut io::stdout().lock()) {
         // `bm toc big.pdf | head` closes the pipe early; that's not an error.
         Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
         other => other,
     }
 }
 
-fn run(cmd: Cmd, out: &mut impl Write) -> Result<()> {
+fn run(cmd: Cmd, password: Option<&str>, out: &mut impl Write) -> Result<()> {
     match cmd {
         Cmd::Info { file } => {
-            let m = Doc::open(&file)?.metadata()?;
+            let m = Doc::open_with_password(&file, password)?.metadata()?;
             let size = format!("{:.1} MB", m.file_size as f64 / 1e6);
             let rows = [
                 ("Title", m.title.as_str()),
@@ -91,7 +95,7 @@ fn run(cmd: Cmd, out: &mut impl Write) -> Result<()> {
             }
         }
         Cmd::Toc { file } => {
-            let toc = Doc::open(&file)?.outline()?;
+            let toc = Doc::open_with_password(&file, password)?.outline()?;
             if toc.is_empty() {
                 writeln!(out, "(no outline)")?;
             }
@@ -105,14 +109,14 @@ fn run(cmd: Cmd, out: &mut impl Write) -> Result<()> {
             writeln!(out, "wrote {} ({n} pages)", output.display())?;
         }
         Cmd::Split { file, ranges, out_dir } => {
-            let groups = parse_ranges(&ranges, Doc::open(&file)?.page_count()?)?;
+            let groups = parse_ranges(&ranges, Doc::open_with_password(&file, password)?.page_count()?)?;
             std::fs::create_dir_all(&out_dir)?;
-            for p in split(&file, &groups, &out_dir)? {
+            for p in split_with_password(&file, &groups, &out_dir, password)? {
                 writeln!(out, "wrote {}", p.display())?;
             }
         }
         Cmd::Render { file, page, scale, output } => {
-            let doc = Doc::open(&file)?;
+            let doc = Doc::open_with_password(&file, password)?;
             let t = Instant::now();
             let r = doc.render(page.saturating_sub(1), scale)?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -126,7 +130,7 @@ fn run(cmd: Cmd, out: &mut impl Write) -> Result<()> {
                 bookmark_core::set_thread_cache_limit(cache_mb << 20);
             }
             let t0 = Instant::now();
-            let doc = Doc::open(&file)?;
+            let doc = Doc::open_with_password(&file, password)?;
             let pages = doc.page_sizes()?.len();
             let open_ms = t0.elapsed().as_secs_f64() * 1e3;
             if pages == 0 {

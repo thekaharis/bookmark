@@ -277,7 +277,7 @@ impl Doc {
             let old = std::mem::replace(&mut self.inner, mupdf::pdf::PdfDocument::new());
             drop(old);
             if let Err(e) = tmp.persist(&target) {
-                if let Ok(mut restored) = Doc::open(&path) {
+                if let Ok(mut restored) = Doc::open_with_password(&path, self.password.as_deref()) {
                     restored.author = self.author.take();
                     *self = restored;
                 }
@@ -288,7 +288,7 @@ impl Doc {
         tmp.persist(&target)?;
 
         let author = self.author.clone();
-        match Doc::open(&path) {
+        match Doc::open_with_password(&path, self.password.as_deref()) {
             Ok(mut reopened) => {
                 reopened.author = author;
                 *self = reopened;
@@ -313,6 +313,10 @@ impl Doc {
     fn write_copy(&self, dst: &Path) -> Result<()> {
         let mut opts = PdfWriteOptions::default();
         opts.set_compress(true).set_garbage_level(1);
+        if self.password.is_some() {
+            // A full rewrite would otherwise drop the original encryption.
+            opts.set_encryption(mupdf::pdf::Encryption::Keep);
+        }
         let dst_str = dst.to_str().context("path is not valid UTF-8")?;
         self.inner.save_with_options(dst_str, opts).with_context(|| format!("saving {}", dst.display()))
     }

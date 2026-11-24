@@ -54,9 +54,29 @@ pub fn split(
     groups: &PageRanges,
     out_dir: impl AsRef<Path>,
 ) -> Result<Vec<PathBuf>> {
+    split_with_password(input, groups, out_dir, None)
+}
+
+/// Like [`split`], unlocking an encrypted input with `password`.
+pub fn split_with_password(
+    input: impl AsRef<Path>,
+    groups: &PageRanges,
+    out_dir: impl AsRef<Path>,
+    password: Option<&str>,
+) -> Result<Vec<PathBuf>> {
     let input = input.as_ref();
-    let src = PdfDocument::open(path_str(input)?)
+    let mut src = PdfDocument::open(path_str(input)?)
         .with_context(|| format!("opening {}", input.display()))?;
+    if src.needs_password()? {
+        match password {
+            None => return Err(crate::doc::PasswordRequired.into()),
+            Some(pw) => {
+                if !src.authenticate(pw)? {
+                    return Err(crate::doc::WrongPassword.into());
+                }
+            }
+        }
+    }
     let total = src.page_count()? as usize;
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("split");
 

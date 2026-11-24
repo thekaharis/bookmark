@@ -19,7 +19,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bookmark_core::{Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, Point, Quad, Snap, TextSelection};
+use bookmark_core::{
+    Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, PasswordRequired, Point, Quad, Snap, TextSelection,
+    WrongPassword,
+};
 use eframe::egui;
 
 /// Identifies an open document. Assigned by the UI, one per tab.
@@ -60,6 +63,8 @@ pub struct EditState {
 pub enum Event {
     Opened { doc: DocId, info: PageInfo, outline: Vec<OutlineItem>, meta: Metadata },
     OpenFailed { doc: DocId, error: String },
+    /// An encrypted PDF needs a password. `wrong`: the last one was incorrect.
+    PasswordRequired { doc: DocId, wrong: bool },
     /// Ready to upload: built here so the UI thread never touches pixels.
     Rendered { job: Job, image: egui::ColorImage },
     RenderFailed { job: Job, error: String },
@@ -97,7 +102,7 @@ struct Search {
 
 #[derive(Default)]
 struct Inbox {
-    open: Vec<(DocId, PathBuf)>,
+    open: Vec<(DocId, PathBuf, Option<String>)>,
     close: Vec<DocId>,
     edits: Vec<(DocId, Edit)>,
     /// Only the latest matters while dragging.
@@ -143,14 +148,19 @@ impl Worker {
     }
 
     pub fn open(&self, doc: DocId, path: PathBuf) {
-        self.with_inbox(|i| i.open.push((doc, path)));
+        self.with_inbox(|i| i.open.push((doc, path, None)));
+    }
+
+    /// Open an encrypted PDF with `password`.
+    pub fn open_with_password(&self, doc: DocId, path: PathBuf, password: String) {
+        self.with_inbox(|i| i.open.push((doc, path, Some(password))));
     }
 
     pub fn close(&self, doc: DocId) {
         self.with_inbox(|i| {
             // Not opened yet? Then just forget the request.
             let before = i.open.len();
-            i.open.retain(|(d, _)| *d != doc);
+            i.open.retain(|(d, _, _)| *d != doc);
             if i.open.len() == before {
                 i.close.push(doc);
             }
@@ -211,7 +221,7 @@ enum Task {
     /// With the author for new annotations.
     Edit(DocId, Edit, String),
     Select(SelectRequest),
-    Open(DocId, PathBuf),
+    Open(DocId, PathBuf, Option<String>),
     Render(Job),
     /// One page of a search; `searched` counts it.
     Search { doc: DocId, generation: u64, needle: String, page: usize, searched: usize, total: usize },
@@ -247,8 +257,8 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
             } else if let Some(s) = g.select.take() {
                 Task::Select(s)
             } else if !g.open.is_empty() {
-                let (d, p) = g.open.remove(0);
-                Task::Open(d, p)
+                let (d, p, pw) = g.open.remove(0);
+                Task::Open(d, p, pw)
             } else if !g.jobs.is_empty() {
                 Task::Render(g.jobs.remove(0))
             } else {
@@ -307,11 +317,13 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
                 let hits = if hits.is_empty() { Vec::new() } else { vec![(page, hits)] };
                 vec![Event::SearchHits { doc, generation, hits, searched, done }]
             }
-            Task::Open(doc, path) => match load(&path) {
+            Task::Open(doc, path, password) => match load(&path, password.as_deref()) {
                 Ok((d, info, outline, meta)) => {
                     docs.insert(doc, Open { doc: d, undo_pages: Vec::new(), redo_pages: Vec::new() });
                     vec![Event::Opened { doc, info, outline, meta }]
                 }
+                Err(e) if e.downcast_ref::<PasswordRequired>().is_some() => vec![Event::PasswordRequired { doc, wrong: false }],
+                Err(e) if e.downcast_ref::<WrongPassword>().is_some() => vec![Event::PasswordRequired { doc, wrong: true }],
                 Err(e) => vec![Event::OpenFailed { doc, error: format!("{e:#}") }],
             },
             Task::Render(job) => {
@@ -421,8 +433,8 @@ fn edit_state(doc: &Doc) -> EditState {
     EditState { dirty: doc.is_dirty(), can_undo: doc.can_undo(), can_redo: doc.can_redo() }
 }
 
-fn load(path: &PathBuf) -> anyhow::Result<(Doc, PageInfo, Vec<OutlineItem>, Metadata)> {
-    let doc = Doc::open(path)?;
+fn load(path: &PathBuf, password: Option<&str>) -> anyhow::Result<(Doc, PageInfo, Vec<OutlineItem>, Metadata)> {
+    let doc = Doc::open_with_password(path, password)?;
     let info = doc.page_info()?;
     let outline = doc.outline().unwrap_or_default();
     let meta = doc.metadata()?;
@@ -558,6 +570,37 @@ mod tests {
 
         assert_eq!(Doc::open(&a).unwrap().page_info().unwrap().annots.len(), 1, "queued Save drained before exit");
         assert_eq!(Doc::open(&copy).unwrap().page_info().unwrap().annots.len(), 1, "queued SaveCopy drained before exit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_prompt_then_opened_through_the_worker() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-password-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.pdf");
+        let locked = dir.join("locked.pdf");
+        sample_pdf(&plain);
+        let doc = mupdf::pdf::PdfDocument::open(plain.to_str().unwrap()).unwrap();
+        let mut opts = mupdf::pdf::PdfWriteOptions::default();
+        opts.set_encryption(mupdf::pdf::Encryption::Aes256)
+            .set_user_password("secret")
+            .set_owner_password("owner");
+        doc.save_with_options(locked.to_str().unwrap(), opts).unwrap();
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, locked.clone());
+        let Event::PasswordRequired { doc, wrong } = next(&w, |e| matches!(e, Event::PasswordRequired { .. })) else { unreachable!() };
+        assert_eq!((doc, wrong), (1, false), "a locked file asks for a password");
+
+        w.open_with_password(1, locked.clone(), "nope".into());
+        let Event::PasswordRequired { doc, wrong } = next(&w, |e| matches!(e, Event::PasswordRequired { .. })) else { unreachable!() };
+        assert_eq!((doc, wrong), (1, true), "a wrong password is reported as such");
+
+        w.open_with_password(1, locked.clone(), "secret".into());
+        let Event::Opened { info, .. } = next(&w, |e| matches!(e, Event::Opened { doc: 1, .. })) else { unreachable!() };
+        assert_eq!(info.sizes.len(), 1);
+        drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

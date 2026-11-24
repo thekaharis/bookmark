@@ -1,9 +1,34 @@
 use std::cell::RefCell;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use mupdf::pdf::PdfDocument;
 use mupdf::{Colorspace, DestinationKind, Device, Matrix, MetadataName, Pixmap, TextPage};
+
+/// Opening an encrypted document without a password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordRequired;
+
+impl fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("password required")
+    }
+}
+
+impl std::error::Error for PasswordRequired {}
+
+/// The password needed to open an encrypted document was wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrongPassword;
+
+impl fmt::Display for WrongPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("incorrect password")
+    }
+}
+
+impl std::error::Error for WrongPassword {}
 
 /// Page dimensions in PDF points (1/72 inch), rotation already applied.
 /// `x0`, `y0`: where the page box starts in page space (usually 0, 0), so
@@ -68,19 +93,49 @@ pub struct Doc {
     pub(crate) dirty: bool,
     /// Recorded as the author of new annotations.
     pub(crate) author: Option<String>,
+    /// The password that unlocked this document, kept so a full rewrite can
+    /// reopen it and so encryption is preserved on save.
+    pub(crate) password: Option<String>,
 }
 
 impl Doc {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_password(path, None)
+    }
+
+    /// Open a PDF, unlocking it with `password` if it is encrypted.
+    /// Fails with [`PasswordRequired`] or [`WrongPassword`] when it can't.
+    pub fn open_with_password(path: impl AsRef<Path>, password: Option<&str>) -> Result<Self> {
         let path = path.as_ref();
         let s = path.to_str().context("path is not valid UTF-8")?;
-        let inner = PdfDocument::open(s).with_context(|| format!("opening {}", path.display()))?;
+        let mut inner = PdfDocument::open(s).with_context(|| format!("opening {}", path.display()))?;
+        let encrypted = inner.needs_password()?;
+        if encrypted {
+            match password {
+                None => return Err(PasswordRequired.into()),
+                Some(pw) => {
+                    if !inner.authenticate(pw)? {
+                        return Err(WrongPassword.into());
+                    }
+                }
+            }
+        }
         let stamp = crate::fs_util::FileStamp::of(path);
         let file_size = stamp.map_or(0, |s| s.len);
-        // Record edits so they can be undone.
+        // Record edits so they can be undone. Only once authenticated: the
+        // journal must not see pages that are still encrypted.
         // SAFETY: valid document on this thread; enabling the journal only allocates.
         unsafe { mupdf_sys::pdf_enable_journal(crate::ffi::context(), crate::ffi::pdf(&inner)) };
-        Ok(Self { inner, path: path.to_path_buf(), file_size, stamp, stext: RefCell::new(Vec::new()), dirty: false, author: None })
+        Ok(Self {
+            inner,
+            path: path.to_path_buf(),
+            file_size,
+            stamp,
+            stext: RefCell::new(Vec::new()),
+            dirty: false,
+            author: None,
+            password: if encrypted { password.map(str::to_owned) } else { None },
+        })
     }
 
     pub fn path(&self) -> &Path {

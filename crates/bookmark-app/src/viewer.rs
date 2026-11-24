@@ -634,6 +634,12 @@ impl Viewer {
                         self.toast(ctx, format!("Error: couldn't open {name}: {error}"));
                     }
                 }
+                Event::PasswordRequired { doc, wrong } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == doc) {
+                        t.password = None;
+                        t.state = DocState::Locked { wrong, input: String::new(), focus: true, reveal: false };
+                    }
+                }
                 Event::Rendered { job, image } => {
                     if self.active != Some(job.doc) || self.textures_for != Some(job.doc) {
                         continue; // tab switched away while rendering
@@ -1059,6 +1065,14 @@ impl Viewer {
     fn canvas_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let canvas = ui.max_rect();
         self.canvas_h = canvas.height();
+        let locked = self.tab().and_then(|t| match &t.state {
+            DocState::Locked { .. } => Some((t.id, t.path.clone(), t.name())),
+            _ => None,
+        });
+        if let Some((id, path, name)) = locked {
+            self.locked_ui(ui, p, id, path, name);
+            return;
+        }
         let Some(tab) = self.tab() else {
             self.empty_state(ui, p);
             return;
@@ -1076,12 +1090,97 @@ impl Viewer {
                 ui.painter().text(c, Align2::CENTER_CENTER, format!("Couldn't open {}", tab.name()), theme::medium(13.5), p.text);
                 ui.painter().text(c + vec2(0.0, 24.0), Align2::CENTER_CENTER, e, theme::mono(11.5), p.danger);
             }
+            DocState::Locked { .. } => {}
             DocState::Ready(_) => {
                 self.pages_ui(ui, p);
                 if !self.dialog_open() {
                     self.page_pill(ui, p, canvas);
                 }
             }
+        }
+    }
+
+    /// The password prompt shown instead of the pages of an encrypted PDF.
+    fn locked_ui(&mut self, ui: &mut egui::Ui, p: &Palette, id: DocId, path: PathBuf, name: String) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let DocState::Locked { wrong, input, focus, reveal } = &mut tab.state else { return };
+        let mut input = std::mem::take(input);
+        let mut reveal = *reveal;
+        let wrong = *wrong;
+        let focus = *focus;
+        let mut unlock = false;
+        let mut close = false;
+
+        let modal = egui::Modal::new(Id::unique(("password", id)))
+            .frame(widgets::modal_frame(p, 20))
+            .backdrop_color(widgets::backdrop(p));
+        let resp = modal.show(ui.ctx(), |ui| {
+            ui.set_width(360.0);
+            ui.vertical_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                icons::paint(ui.painter(), Icon::Lock, r, p.accent);
+            });
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(&name).font(theme::medium(14.0)).color(p.text));
+                ui.add_space(3.0);
+                ui.label(RichText::new("This document is password-protected.").color(p.muted));
+            });
+            ui.add_space(14.0);
+
+            Frame::new()
+                .fill(p.canvas)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(p.r(8)))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            TextEdit::singleline(&mut input)
+                                .password(!reveal)
+                                .hint_text(RichText::new("Password").color(p.faint))
+                                .frame(Frame::NONE)
+                                .desired_width((ui.available_width() - 58.0).max(80.0)),
+                        );
+                        if focus {
+                            edit.request_focus();
+                        }
+                        if widgets::small_button(ui, if reveal { "Hide" } else { "Show" }, false).clicked() {
+                            reveal = !reveal;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+            // Reserve the line, so the card doesn't jump when the error appears.
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+            if wrong {
+                ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Incorrect password. Try again.", theme::mono(11.0), p.danger);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "Close", false).clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = !input.is_empty();
+                    if ui.add_enabled_ui(enabled, |ui| widgets::button(ui, "Unlock", true)).inner.clicked() {
+                        unlock = true;
+                    }
+                });
+            });
+            if ui.input(|i| i.key_pressed(Key::Enter)) && !input.is_empty() {
+                unlock = true;
+            }
+        });
+
+        if unlock && !input.is_empty() {
+            tab.password = Some(input.clone());
+            tab.state = DocState::Loading;
+            self.worker.open_with_password(id, path, input);
+        } else if close || resp.should_close() {
+            self.close_tab(id);
+        } else {
+            tab.state = DocState::Locked { wrong, input, focus: false, reveal };
         }
     }
 
@@ -1681,7 +1780,8 @@ impl eframe::App for Viewer {
 
         if self.split.open {
             let doc = self.active_idx().and_then(|i| self.tabs[i].page_count().map(|n| (&self.tabs[i].path, n)));
-            self.split.show(&ctx, &self.status_tx, doc);
+            let password = self.active_idx().and_then(|i| self.tabs[i].password.as_deref());
+            self.split.show(&ctx, &self.status_tx, doc, password);
         }
         if self.merge.open {
             let open_now: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();

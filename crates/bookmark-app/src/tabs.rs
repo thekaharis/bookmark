@@ -133,6 +133,8 @@ pub enum DocState {
     Loading,
     Ready(OpenDoc),
     Failed(String),
+    /// An encrypted PDF waiting for its password.
+    Locked { wrong: bool, input: String, focus: bool, reveal: bool },
 }
 
 /// Everything that belongs to one open document.
@@ -172,6 +174,9 @@ pub struct Tab {
     pub links: Vec<Link>,
     /// Unsaved changes and undo/redo availability.
     pub edit: EditState,
+    /// The password that unlocked this document, kept so a split can reopen it.
+    /// Cleared after a wrong entry, and with the tab when it closes.
+    pub password: Option<String>,
 }
 
 impl Tab {
@@ -204,6 +209,7 @@ impl Tab {
             fields: Vec::new(),
             links: Vec::new(),
             edit: EditState::default(),
+            password: None,
         }
     }
 
@@ -467,6 +473,7 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
             let (sub, sub_color) = match &tab.state {
                 DocState::Loading => ("Opening…".to_owned(), p.faint),
                 DocState::Failed(_) => ("Couldn't open".to_owned(), p.danger),
+                DocState::Locked { .. } => ("Locked".to_owned(), p.accent),
                 DocState::Ready(d) => (format!("p. {} / {}", tab.current_page + 1, d.sizes.len()), p.faint),
             };
             painter.with_clip_rect(clip).text(pos2(text_x, rect.center().y + 8.5), Align2::LEFT_CENTER, sub, theme::mono(10.5), sub_color);
@@ -482,6 +489,7 @@ pub fn strip(ui: &mut Ui, p: &Palette, tabs: &[Tab], active: Option<DocId>) -> O
             if resp.hovered() {
                 let tip = match &tab.state {
                     DocState::Failed(e) => format!("{}\n\n{e}", tab.path.display()),
+                    DocState::Locked { .. } => format!("{}\n\nPassword required", tab.path.display()),
                     _ if tab.edit.dirty => format!("{}\n\nUnsaved changes", tab.path.display()),
                     _ => tab.path.display().to_string(),
                 };
