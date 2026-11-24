@@ -21,6 +21,7 @@ pub enum Icon {
     Open,
     Merge,
     Split,
+    Print,
     Theme,
     Close,
     Document,
@@ -97,6 +98,14 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             // a sheet cut in two
             p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(7.0, 13.0)), 1.5 * u, stroke, StrokeKind::Middle);
             p.rect_stroke(Rect::from_min_max(at(9.0, 3.0), at(14.0, 13.0)), 1.5 * u, stroke, StrokeKind::Middle);
+        }
+        Icon::Print => {
+            // a printer: paper in at the top, body, paper out at the bottom
+            p.rect_stroke(Rect::from_min_max(at(5.0, 2.0), at(11.0, 6.5)), 1.0 * u, stroke, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(2.5, 6.5), at(13.5, 11.5)), 1.5 * u, stroke, StrokeKind::Middle);
+            line(&[at(5.0, 11.5), at(5.0, 14.0), at(11.0, 14.0), at(11.0, 11.5)]);
+            line(&[at(5.5, 9.2), at(10.5, 9.2)]);
+            p.circle_filled(at(11.4, 8.0), 0.7 * u, color);
         }
         Icon::Theme => {
             // half-filled circle

@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use crate::config::{self, Config, Mode, Recolor};
 use crate::open_docs;
 use crate::prefs::{Change, Prefs, Target};
+use crate::print::{PrintDialog, PrintOptions, PrintRequest, PrintTarget};
 use crate::search::{self, Search};
 
 use eframe::egui::emath::GuiRounding;
@@ -130,6 +131,10 @@ pub struct Viewer {
 
     merge: MergeDialog,
     split: SplitDialog,
+    print: PrintDialog,
+    /// Print jobs whose PDF is still being exported: options and job title.
+    pending_prints: HashMap<u64, (PrintOptions, String)>,
+    next_print: u64,
     toasts: Vec<Toast>,
     status_tx: Sender<String>,
     status_rx: Receiver<String>,
@@ -191,6 +196,9 @@ impl Viewer {
             canvas_h: 600.0,
             merge: MergeDialog::default(),
             split: SplitDialog::default(),
+            print: PrintDialog::default(),
+            pending_prints: HashMap::new(),
+            next_print: 1,
             toasts: Vec::new(),
             status_tx,
             status_rx,
@@ -593,7 +601,7 @@ impl Viewer {
 
     /// A modal dialog owns the keyboard and covers the page controls.
     fn dialog_open(&self) -> bool {
-        self.merge.open || self.split.open || self.finder.open || self.help_open || self.prefs.open || self.confirm.is_some()
+        self.merge.open || self.split.open || self.print.open || self.finder.open || self.help_open || self.prefs.open || self.confirm.is_some()
     }
 
     fn toast(&mut self, ctx: &egui::Context, text: String) {
@@ -735,6 +743,33 @@ impl Viewer {
                         self.toast(ctx, format!("Error: couldn't save: {e}"));
                     }
                 },
+                Event::PrintExported { doc, request_id, dst, page_count, result } => {
+                    let Some((options, title)) = self.pending_prints.remove(&request_id) else { continue };
+                    match result {
+                        Ok(()) if page_count > 0 => {
+                            let tx = self.status_tx.clone();
+                            let ctx = ctx.clone();
+                            std::thread::spawn(move || {
+                                let msg = match crate::print::submit_print_job(&dst, &options, &title) {
+                                    Ok(msg) => msg,
+                                    Err(e) => format!("Error: couldn't print: {e:#}"),
+                                };
+                                let _ = tx.send(msg);
+                                ctx.request_repaint();
+                            });
+                        }
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&dst);
+                            self.toast(ctx, "Error: the print copy had no pages".into());
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&dst);
+                            let name = self.tabs.iter().find(|t| t.id == doc).map(|t| t.name());
+                            let what = name.map_or_else(|| "this document".to_owned(), |n| n);
+                            self.toast(ctx, format!("Error: couldn't prepare {what} for printing: {e}"));
+                        }
+                    }
+                }
                 Event::EditFailed { error } => self.toast(ctx, format!("Error: {error}")),
                 Event::RenderFailed { job, error } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == job.doc) {
@@ -842,6 +877,7 @@ impl Viewer {
             }
             Cmd::Merge => self.open_merge(),
             Cmd::Split => self.split.open = self.tab().is_some_and(|t| t.doc().is_some()),
+            Cmd::Print => self.open_print(ctx),
             Cmd::NextTab => self.cycle_tab(1),
             Cmd::PrevTab => self.cycle_tab(-1),
             Cmd::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
@@ -925,6 +961,29 @@ impl Viewer {
         }
     }
 
+    /// Show the Print dialog for the active document (printers are found in the background).
+    fn open_print(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tab() else { return };
+        if tab.doc().is_none() {
+            return;
+        }
+        self.print.begin(ctx);
+    }
+
+    /// Export the chosen pages, then hand the PDF to the printer off the UI thread.
+    /// Committing form text first puts it ahead of the export in the worker's queue.
+    fn start_print(&mut self, request: PrintRequest) {
+        let Some(tab) = self.tab() else { return };
+        let id = tab.id;
+        self.flush_fill_for(id);
+
+        let request_id = self.next_print;
+        self.next_print += 1;
+        let dst = crate::print::temp_pdf_path(request_id);
+        self.pending_prints.insert(request_id, (request.options, request.job_title));
+        self.worker.edit(id, Edit::ExportPrint { pages: request.pages, dst, request_id });
+    }
+
     /// Write the document, with any edits, to a new file.
     fn save_copy(&mut self) {
         let Some(tab) = self.tab() else { return };
@@ -973,6 +1032,7 @@ impl Viewer {
                 button(ui, Icon::Theme, if p.dark { "Light theme" } else { "Dark theme" }, Cmd::ToggleTheme);
                 button(ui, Icon::Keyboard, "Keyboard shortcuts", Cmd::Help);
                 let has_doc = self.tab().is_some_and(|t| t.doc().is_some());
+                ui.add_enabled_ui(has_doc, |ui| button(ui, Icon::Print, "Print…", Cmd::Print));
                 ui.add_enabled_ui(has_doc, |ui| button(ui, Icon::Split, "Split…", Cmd::Split));
                 button(ui, Icon::Merge, "Merge…", Cmd::Merge);
                 button(ui, Icon::Open, "Open…", Cmd::Open);
@@ -1787,6 +1847,14 @@ impl eframe::App for Viewer {
             let open_now: Vec<&std::path::Path> = self.tabs.iter().map(|t| t.path.as_path()).collect();
             self.merge.show(&ctx, &self.status_tx, &open_now);
         }
+        if self.print.open {
+            let target = self.tab().and_then(|t| {
+                t.page_count().map(|n| PrintTarget { name: t.name(), page_count: n, current_page: t.current_page })
+            });
+            if let Some(request) = self.print.show(&ctx, target) {
+                self.start_print(request);
+            }
+        }
 
         self.fill.end_frame();
         if let Some(shot) = self.shot.take() {
@@ -1929,6 +1997,11 @@ impl Viewer {
                 "split" => {
                     self.split.open = true;
                     self.split.ranges = "1-18; 19-120; 121-end".into();
+                }
+                "print" => {
+                    self.print.begin(ctx);
+                    self.print.options.page_mode = crate::print::PageMode::Range;
+                    self.print.options.range_text = "1-2, 3".into();
                 }
                 "recent" => self.finder.show_scope(Scope::Recent, &self.recent, ctx),
                 "find" => {

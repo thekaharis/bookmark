@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! BOOKMARK_SHOT=out.ppm BOOKMARK_THEME=light BOOKMARK_PAGE=20 \
-//! BOOKMARK_TAB=info|markup BOOKMARK_TOOL=highlight|pen|eraser BOOKMARK_DIALOG=merge|split|recent|help|prefs BOOKMARK_PREFS=themes BOOKMARK_PREFIX=K|Q|O \
+//! BOOKMARK_TAB=info|markup BOOKMARK_TOOL=highlight|pen|eraser BOOKMARK_DIALOG=merge|split|print|recent|help|prefs BOOKMARK_PREFS=themes BOOKMARK_PREFIX=K|Q|O \
 //! BOOKMARK_DIRTY=1 BOOKMARK_FIELD=email BOOKMARK_TYPE=Test BOOKMARK_ACTIVE=2 BOOKMARK_DATA_DIR=/tmp/x \
 //! BOOKMARK_SIZE=1440x900 bookmark a.pdf b.pdf
 //! ```

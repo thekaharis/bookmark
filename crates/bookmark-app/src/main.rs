@@ -12,6 +12,7 @@ mod links;
 mod markup;
 mod open_docs;
 mod prefs;
+mod print;
 mod recent;
 mod search;
 mod tabs;

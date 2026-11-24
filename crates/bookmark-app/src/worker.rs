@@ -49,6 +49,9 @@ pub enum Edit {
     Redo,
     Save,
     SaveCopy(PathBuf),
+    /// Write a print-ready copy (all pages when `pages` is `None`) to `dst`.
+    /// Running it here means every edit queued before it is already applied.
+    ExportPrint { pages: Option<Vec<usize>>, dst: PathBuf, request_id: u64 },
 }
 
 /// After any edit: what the UI shows about saving and undo.
@@ -79,6 +82,8 @@ pub enum Event {
     Edited { doc: DocId, state: EditState },
     /// `copy`: where a copy was written, if this was "save a copy".
     Saved { doc: DocId, copy: Option<PathBuf>, file_size: Option<u64>, result: Result<(), String> },
+    /// A print-ready copy was written (or not): the UI sends it to a printer.
+    PrintExported { doc: DocId, request_id: u64, dst: PathBuf, page_count: usize, result: Result<(), String> },
     EditFailed { error: String },
 }
 
@@ -358,7 +363,7 @@ fn run(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Contex
 /// Apply one edit and report what changed.
 fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
     let Open { doc, undo_pages, redo_pages } = open;
-    let is_new = !matches!(edit, Edit::Undo | Edit::Redo | Edit::Save | Edit::SaveCopy(_));
+    let is_new = !matches!(edit, Edit::Undo | Edit::Redo | Edit::Save | Edit::SaveCopy(_) | Edit::ExportPrint { .. });
     let changed: anyhow::Result<Vec<usize>> = match edit {
         Edit::Highlight { page, quads, color } => doc.add_highlight(page, &quads, color).map(|_| vec![page]),
         Edit::Ink { page, strokes, color, width } => doc.add_ink(page, &strokes, color, width).map(|_| vec![page]),
@@ -392,6 +397,14 @@ fn apply(id: DocId, open: &mut Open, edit: Edit) -> Vec<Event> {
         Edit::SaveCopy(dst) => {
             let result = doc.save_copy(&dst).map_err(|e| format!("{e:#}"));
             return vec![Event::Saved { doc: id, copy: Some(dst), file_size: None, result }];
+        }
+        Edit::ExportPrint { pages, dst, request_id } => {
+            let result = doc.export_for_print(pages.as_deref(), &dst).map_err(|e| format!("{e:#}"));
+            let page_count = match &result {
+                Ok(n) => *n,
+                Err(_) => 0,
+            };
+            return vec![Event::PrintExported { doc: id, request_id, dst, page_count, result: result.map(|_| ()) }];
         }
     };
     let pages = match changed {
@@ -600,6 +613,32 @@ mod tests {
         w.open_with_password(1, locked.clone(), "secret".into());
         let Event::Opened { info, .. } = next(&w, |e| matches!(e, Event::Opened { doc: 1, .. })) else { unreachable!() };
         assert_eq!(info.sizes.len(), 1);
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_export_runs_after_queued_edits() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-print-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.pdf");
+        sample_pdf(&path);
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, path.clone());
+        let _ = next(&w, |e| matches!(e, Event::Opened { doc: 1, .. }));
+
+        // The highlight and the export are queued together: the export must see it.
+        let quad = [(70.0, 84.0), (320.0, 84.0), (70.0, 106.0), (320.0, 106.0)];
+        w.edit(1, Edit::Highlight { page: 0, quads: vec![quad], color: [1.0, 0.86, 0.36] });
+        let dst = dir.join("print.pdf");
+        w.edit(1, Edit::ExportPrint { pages: None, dst: dst.clone(), request_id: 7 });
+
+        let Event::PrintExported { request_id, page_count, result, .. } = next(&w, |e| matches!(e, Event::PrintExported { .. })) else { unreachable!() };
+        assert_eq!((request_id, page_count), (7, 1));
+        assert!(result.is_ok());
+        assert_eq!(Doc::open(&dst).unwrap().page_info().unwrap().annots.len(), 1, "the queued highlight is in the print copy");
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }

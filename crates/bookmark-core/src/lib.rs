@@ -17,6 +17,7 @@ mod fs_util;
 mod links;
 mod markup;
 pub mod ops;
+mod print;
 mod text;
 
 pub use cache::{DEFAULT_CACHE_BYTES, set_thread_cache_limit};
