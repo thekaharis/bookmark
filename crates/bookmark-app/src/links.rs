@@ -1,10 +1,9 @@
-//! Clickable links on the page: hover feedback and click handling.
+//! Clickable links on the page: hover feedback, click detection, and safe external URL opening.
 //!
-//! This module only knows about geometry and the target; the viewer decides
-//! what a click means (jump inside the document, or hand a URI to the OS).
-//! It deliberately creates one small click-sensing widget per link instead of
-//! a canvas-wide one, so dragging across linked text still reaches the Select
-//! tool's text selection.
+//! This module knows only about geometry and targets; the viewer decides what a
+//! click means (jump inside the document, or hand a URI to the OS). It creates
+//! one small click-only widget per link instead of a canvas-wide widget so
+//! dragging across linked text still reaches the Select tool's text selection.
 
 use std::process::Command;
 
@@ -20,37 +19,35 @@ pub enum LinkClick {
     External(String),
 }
 
-/// The links the user can open.
+/// URL schemes Bookmark is willing to hand off to the operating system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scheme {
+enum AllowedScheme {
     Http,
     Https,
-    Mail,
+    Mailto,
 }
 
-/// The scheme of `url`, case-insensitively; `None` for anything else.
-fn scheme(url: &str) -> Option<Scheme> {
+fn allowed_scheme(url: &str) -> Option<AllowedScheme> {
     let bytes = url.as_bytes();
-    let starts = |prefix: &[u8]| bytes.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
-    if starts(b"http://") {
-        Some(Scheme::Http)
-    } else if starts(b"https://") {
-        Some(Scheme::Https)
-    } else if starts(b"mailto:") {
-        Some(Scheme::Mail)
+    let starts_with_ci = |prefix: &[u8]| bytes.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+    if starts_with_ci(b"http://") {
+        Some(AllowedScheme::Http)
+    } else if starts_with_ci(b"https://") {
+        Some(AllowedScheme::Https)
+    } else if starts_with_ci(b"mailto:") {
+        Some(AllowedScheme::Mailto)
     } else {
         None
     }
 }
 
-/// Check that `url` uses one of the schemes we are willing to hand to the OS.
-/// Returns the trimmed URL on success.
+/// Validate that `url` uses an allowed scheme and return the trimmed URL.
 fn validate_url(url: &str) -> Result<&str, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("this link has no address".to_owned());
     }
-    if scheme(url).is_none() {
+    if allowed_scheme(url).is_none() {
         return Err(format!("blocked unsafe link: only http, https and mailto addresses can be opened ({url})"));
     }
     Ok(url)
@@ -58,9 +55,9 @@ fn validate_url(url: &str) -> Result<&str, String> {
 
 /// Open an external link in the user's browser or mail client.
 ///
-/// Only `http://`, `https://` and `mailto:` are allowed; anything else (for
-/// example `file://` or `javascript:`) is refused. No shell is involved, so a
-/// URL can never be interpreted as a command.
+/// Only `http://`, `https://`, and `mailto:` are allowed; anything else
+/// (`file://`, `javascript:`, etc.) is refused. No shell is invoked, so a URL
+/// can never be interpreted as a command.
 pub fn open_external(url: &str) -> Result<(), String> {
     let url = validate_url(url)?;
     let mut cmd;
@@ -82,19 +79,19 @@ pub fn open_external(url: &str) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("couldn't open the link: {e}"))
 }
 
-/// The smallest link on `page` whose rectangle contains `pt` (page space).
+/// Find the smallest link on `page` whose rectangle contains `(x, y)` in page space.
 pub fn hit(links: &[Link], page: usize, (x, y): Point) -> Option<&Link> {
     links
         .iter()
-        .filter(|l| l.page == page && x >= l.rect[0] && x <= l.rect[2] && y >= l.rect[1] && y <= l.rect[3])
-        .min_by(|a, b| area(a.rect).total_cmp(&area(b.rect)))
+        .filter(|link| link.page == page && x >= link.rect[0] && x <= link.rect[2] && y >= link.rect[1] && y <= link.rect[3])
+        .min_by(|a, b| rect_area(a.rect).total_cmp(&rect_area(b.rect)))
 }
 
-fn area(r: [f32; 4]) -> f32 {
+fn rect_area(r: [f32; 4]) -> f32 {
     (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
 }
 
-/// Text for the hover tooltip: where an internal link goes, or the URL.
+/// Hover tooltip text describing where a link leads.
 pub fn tooltip(target: &LinkTarget) -> String {
     match target {
         LinkTarget::Internal { page, .. } => format!("Go to page {}", page + 1),
@@ -102,56 +99,57 @@ pub fn tooltip(target: &LinkTarget) -> String {
     }
 }
 
-fn click_of(link: &Link) -> LinkClick {
+fn to_link_click(link: &Link) -> LinkClick {
     match &link.target {
         LinkTarget::Internal { page, top } => LinkClick::Internal { page: *page, top: *top },
         LinkTarget::External(url) => LinkClick::External(url.clone()),
     }
 }
 
-/// Hover feedback and clicks for the links on the visible `pages`.
+/// Render hover feedback and sense clicks for links on the visible `pages`.
 ///
-/// Only call this with the Select tool active and no form field being edited;
-/// `None` means nothing was clicked this frame. A drag never counts as a
-/// click (each link is a click-only widget), so selecting text that happens to
-/// be linked still works.
-pub fn canvas(ui: &Ui, pages: &[PageGeom], links: &[Link], p: &Palette) -> Option<LinkClick> {
+/// Only call when the Select tool is active and no form field is focused.
+/// Returns `Some` if a link was clicked this frame. Each link senses clicks
+/// only (not drags), so dragging across linked text still selects text.
+pub fn canvas(ui: &Ui, pages: &[PageGeom], links: &[Link], palette: &Palette) -> Option<LinkClick> {
     if links.is_empty() {
         return None;
     }
-    // The smallest link under the pointer, for hover feedback. (Clicks are
-    // handled per link below; a drag never becomes a click.)
-    let hover = ui.ctx().pointer_hover_pos().and_then(|pos| {
+
+    // Identify the single smallest link under the pointer for hover styling.
+    let hovered_link = ui.ctx().pointer_hover_pos().and_then(|pos| {
         let geom = pages.iter().find(|g| g.rect.contains(pos))?;
         hit(links, geom.page, geom.to_page(pos))
     });
-    let mut click = None;
+
+    let mut clicked = None;
     for geom in pages {
-        if !links.iter().any(|l| l.page == geom.page) {
+        // Place smaller links last so they win overlapping click hit-tests.
+        let mut page_links: Vec<(usize, &Link)> = links.iter().enumerate().filter(|(_, l)| l.page == geom.page).collect();
+        if page_links.is_empty() {
             continue;
         }
-        // Smaller links are added last, so they win overlapping clicks.
-        let mut on_page: Vec<(usize, &Link)> = links.iter().enumerate().filter(|(_, l)| l.page == geom.page).collect();
-        on_page.sort_by(|(_, a), (_, b)| area(b.rect).total_cmp(&area(a.rect)));
-        for (i, link) in on_page {
+        page_links.sort_by(|(_, a), (_, b)| rect_area(b.rect).total_cmp(&rect_area(a.rect)));
+
+        for (idx, link) in page_links {
             let rect = geom.rect_to_screen(link.rect);
             if !rect.is_positive() {
                 continue;
             }
-            let resp = ui.interact(rect, Id::unique(("page-link", link.page, i)), Sense::CLICK);
+            let resp = ui.interact(rect, Id::unique(("page-link", link.page, idx)), Sense::CLICK);
             if resp.clicked() {
-                click = Some(click_of(link));
+                clicked = Some(to_link_click(link));
             }
-            if resp.hovered() && hover.is_some_and(|h| std::ptr::eq(h, link)) {
+            if resp.hovered() && hovered_link.is_some_and(|h| std::ptr::eq(h, link)) {
                 let painter = ui.painter();
-                painter.rect_filled(rect.expand(1.5), 3.0, p.accent.gamma_multiply(0.14));
-                painter.hline(rect.x_range(), rect.max.y + 1.5, Stroke::new(1.0, p.accent.gamma_multiply(0.85)));
+                painter.rect_filled(rect.expand(1.5), 3.0, palette.accent.gamma_multiply(0.14));
+                painter.hline(rect.x_range(), rect.max.y + 1.5, Stroke::new(1.0, palette.accent.gamma_multiply(0.85)));
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 resp.on_hover_text(tooltip(&link.target));
             }
         }
     }
-    click
+    clicked
 }
 
 #[cfg(test)]
@@ -174,11 +172,11 @@ mod tests {
             link(0, [20.0, 20.0, 60.0, 40.0], internal(2)),
             link(1, [0.0, 0.0, 200.0, 200.0], internal(3)),
         ];
-        assert_eq!(hit(&links, 0, (30.0, 30.0)).map(click_of), Some(LinkClick::Internal { page: 2, top: Some(10.0) }), "smaller link wins");
-        assert_eq!(hit(&links, 0, (150.0, 150.0)).map(click_of), Some(LinkClick::Internal { page: 1, top: Some(10.0) }));
-        assert_eq!(hit(&links, 1, (30.0, 30.0)).map(click_of), Some(LinkClick::Internal { page: 3, top: Some(10.0) }), "page filter");
-        assert!(hit(&links, 2, (30.0, 30.0)).is_none(), "no links on page 2");
-        assert!(hit(&links, 0, (500.0, 500.0)).is_none(), "outside every rect");
+        assert_eq!(hit(&links, 0, (30.0, 30.0)).map(to_link_click), Some(LinkClick::Internal { page: 2, top: Some(10.0) }));
+        assert_eq!(hit(&links, 0, (150.0, 150.0)).map(to_link_click), Some(LinkClick::Internal { page: 1, top: Some(10.0) }));
+        assert_eq!(hit(&links, 1, (30.0, 30.0)).map(to_link_click), Some(LinkClick::Internal { page: 3, top: Some(10.0) }));
+        assert!(hit(&links, 2, (30.0, 30.0)).is_none());
+        assert!(hit(&links, 0, (500.0, 500.0)).is_none());
     }
 
     #[test]
@@ -191,7 +189,7 @@ mod tests {
             assert!(!err.is_empty(), "{url} must be refused with a message");
         }
         assert!(validate_url("javascript:alert(1)").unwrap_err().contains("blocked"));
-        assert_eq!(validate_url("  https://example.com  "), Ok("https://example.com"), "trimmed");
+        assert_eq!(validate_url("  https://example.com  "), Ok("https://example.com"));
     }
 
     #[test]

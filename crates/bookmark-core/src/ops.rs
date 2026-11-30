@@ -1,29 +1,28 @@
-//! Document-level operations: merge and split.
+//! Document-level operations: merge, split, and batch rotate.
 //!
-//! Both work by grafting page objects between documents, so page content,
-//! fonts and images are copied byte-for-byte (no re-rendering, no quality loss).
+//! Merge and split graft page objects between documents, so page content, fonts,
+//! and images are copied byte-for-byte with no re-rendering or quality loss.
 //! Shared resources are deduplicated on save via garbage collection.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use mupdf::pdf::{InsertPdfOptions, PageSelection, PdfDocument, PdfWriteOptions};
 
-/// A list of zero-based page index groups. Each group becomes one output file
-/// when splitting.
+use crate::doc::{authenticate_pdf, validate_page_index};
+use crate::fs_util::{atomic_write, path_to_str, same_file};
+use crate::rotate::validate_rotation_degrees;
+
+/// A list of zero-based page index groups. Each group becomes one output file when splitting.
 pub type PageRanges = Vec<Vec<usize>>;
 
-fn path_str(p: &Path) -> Result<&str> {
-    p.to_str().with_context(|| format!("path is not valid UTF-8: {}", p.display()))
-}
-
-fn write_options() -> PdfWriteOptions {
-    let mut o = PdfWriteOptions::default();
-    o.set_compress(true)
+fn compact_write_options() -> PdfWriteOptions {
+    let mut opts = PdfWriteOptions::default();
+    opts.set_compress(true)
         .set_compress_images(true)
         .set_compress_fonts(true)
         .set_garbage_level(3); // drop unused objects and merge duplicates
-    o
+    opts
 }
 
 /// Concatenate `inputs` (in order) into a new PDF at `output`.
@@ -31,29 +30,27 @@ pub fn merge(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<us
     if inputs.is_empty() {
         bail!("merge needs at least one input file");
     }
-    let mut out = PdfDocument::new();
+    let mut merged = PdfDocument::new();
     for input in inputs {
         let input = input.as_ref();
-        let src = PdfDocument::open(path_str(input)?)
+        let src = PdfDocument::open(path_to_str(input)?)
             .with_context(|| format!("opening {}", input.display()))?;
-        out.insert_pdf(&src, InsertPdfOptions::default())
+        merged
+            .insert_pdf(&src, InsertPdfOptions::default())
             .with_context(|| format!("copying pages from {}", input.display()))?;
     }
-    let count = out.page_count()? as usize;
-    crate::fs_util::atomic_write(output.as_ref(), |tmp| {
-        out.save_with_options(path_str(tmp)?, write_options())
+    let page_count = merged.page_count()? as usize;
+    atomic_write(output.as_ref(), |tmp| {
+        merged
+            .save_with_options(path_to_str(tmp)?, compact_write_options())
             .context("saving merged PDF")
     })?;
-    Ok(count)
+    Ok(page_count)
 }
 
 /// Split `input` into one file per page group, written to `out_dir` as
 /// `<stem>-<n>.pdf`. Returns the written paths.
-pub fn split(
-    input: impl AsRef<Path>,
-    groups: &PageRanges,
-    out_dir: impl AsRef<Path>,
-) -> Result<Vec<PathBuf>> {
+pub fn split(input: impl AsRef<Path>, groups: &PageRanges, out_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     split_with_password(input, groups, out_dir, None)
 }
 
@@ -65,19 +62,10 @@ pub fn split_with_password(
     password: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
     let input = input.as_ref();
-    let mut src = PdfDocument::open(path_str(input)?)
-        .with_context(|| format!("opening {}", input.display()))?;
-    if src.needs_password()? {
-        match password {
-            None => return Err(crate::doc::PasswordRequired.into()),
-            Some(pw) => {
-                if !src.authenticate(pw)? {
-                    return Err(crate::doc::WrongPassword.into());
-                }
-            }
-        }
-    }
-    let total = src.page_count()? as usize;
+    let mut src = PdfDocument::open(path_to_str(input)?).with_context(|| format!("opening {}", input.display()))?;
+    authenticate_pdf(&mut src, password)?;
+
+    let total_pages = src.page_count()? as usize;
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("split");
 
     // Validate every group before writing any file to disk.
@@ -85,21 +73,21 @@ pub fn split_with_password(
         if pages.is_empty() {
             bail!("empty page group");
         }
-        if let Some(&bad) = pages.iter().find(|&&p| p >= total) {
-            bail!("page {} is out of range (document has {total} pages)", bad + 1);
+        for &page in pages {
+            validate_page_index(page, total_pages)?;
         }
     }
 
     let mut written = Vec::with_capacity(groups.len());
-    for (i, pages) in groups.iter().enumerate() {
+    for (group_idx, pages) in groups.iter().enumerate() {
         let mut out = PdfDocument::new();
         out.insert_pdf(
             &src,
             InsertPdfOptions { source_pages: PageSelection::Pages(pages.clone()), ..Default::default() },
         )?;
-        let path = out_dir.as_ref().join(format!("{stem}-{}.pdf", i + 1));
-        crate::fs_util::atomic_write(&path, |tmp| {
-            out.save_with_options(path_str(tmp)?, write_options())
+        let path = out_dir.as_ref().join(format!("{stem}-{}.pdf", group_idx + 1));
+        atomic_write(&path, |tmp| {
+            out.save_with_options(path_to_str(tmp)?, compact_write_options())
                 .with_context(|| format!("saving {}", path.display()))
         })?;
         written.push(path);
@@ -110,7 +98,7 @@ pub fn split_with_password(
 /// Rotate pages of `input` clockwise by `delta_deg` (a multiple of 90).
 ///
 /// `pages` is zero-based; `None` means every page. With no `output` the file is
-/// saved in place, otherwise a copy is written atomically and `input` is left
+/// saved in place; otherwise a copy is written atomically and `input` is left
 /// untouched. Returns how many pages actually changed.
 pub fn rotate(input: impl AsRef<Path>, pages: Option<&[usize]>, delta_deg: i32, output: Option<&Path>) -> Result<usize> {
     rotate_with_password(input, pages, delta_deg, output, None)
@@ -124,73 +112,76 @@ pub fn rotate_with_password(
     output: Option<&Path>,
     password: Option<&str>,
 ) -> Result<usize> {
-    if delta_deg % 90 != 0 {
-        bail!("rotation must be a multiple of 90 degrees (got {delta_deg})");
-    }
+    validate_rotation_degrees(delta_deg)?;
     let input = input.as_ref();
     let mut doc = crate::Doc::open_with_password(input, password)?;
-    let count = doc.page_count()?;
-    let pages: Vec<usize> = match pages {
+    let page_count = doc.page_count()?;
+
+    let target_pages: Vec<usize> = match pages {
         Some(pages) => pages.to_vec(),
-        None => (0..count).collect(),
+        None => (0..page_count).collect(),
     };
-    if let Some(&bad) = pages.iter().find(|&&page| page >= count) {
-        bail!("page {} is out of range (document has {count} pages)", bad + 1);
+    for &page in &target_pages {
+        validate_page_index(page, page_count)?;
     }
-    let changes: Vec<(usize, i32)> = pages.into_iter().map(|page| (page, delta_deg)).collect();
-    let changed = doc.rotate_pages(&changes)?.len();
-    if changed == 0 {
-        // A full turn: never rewrite the source, but still honour an explicit copy target.
-        if let Some(dst) = output.filter(|dst| !crate::fs_util::same_file(input, dst)) {
+
+    let changes: Vec<(usize, i32)> = target_pages.into_iter().map(|page| (page, delta_deg)).collect();
+    let changed_count = doc.rotate_pages(&changes)?.len();
+    if changed_count == 0 {
+        // A full 360° turn: never rewrite the source, but still honor an explicit copy target.
+        if let Some(dst) = output.filter(|dst| !same_file(input, dst)) {
             doc.save_copy(dst)?;
         }
         return Ok(0);
     }
+
     match output {
-        Some(dst) if crate::fs_util::same_file(input, dst) => doc.save()?,
-        Some(dst) => doc.save_copy(dst)?,
-        None => doc.save()?,
+        Some(dst) if !same_file(input, dst) => doc.save_copy(dst)?,
+        _ => doc.save()?,
     }
-    Ok(changed)
+    Ok(changed_count)
 }
 
 /// Parse a human page spec into groups of zero-based indices.
 ///
 /// Groups are separated by `;`, items within a group by `,`. Pages are one-based.
-/// `"1-3;4;5-10"` → three files. `"1-3,7"` → one file with pages 1,2,3,7.
-/// `"each"` → one file per page. `"end"` may be used as the last page.
+/// - `"1-3;4;5-10"` → three files
+/// - `"1-3,7"` → one file with pages 1, 2, 3, 7
+/// - `"each"` → one file per page
+/// - `"end"` may be used as the last page
 pub fn parse_ranges(spec: &str, page_count: usize) -> Result<PageRanges> {
     let spec = spec.trim();
     if spec.eq_ignore_ascii_case("each") {
-        return Ok((0..page_count).map(|p| vec![p]).collect());
+        return Ok((0..page_count).map(|page| vec![page]).collect());
     }
-    let page = |s: &str| -> Result<usize> {
-        let s = s.trim();
-        let n = if s.eq_ignore_ascii_case("end") {
+
+    let parse_page_num = |token: &str| -> Result<usize> {
+        let token = token.trim();
+        let one_based = if token.eq_ignore_ascii_case("end") {
             page_count
         } else {
-            s.parse::<usize>().with_context(|| format!("not a page number: {s:?}"))?
+            token.parse::<usize>().with_context(|| format!("not a page number: {token:?}"))?
         };
-        if n == 0 || n > page_count {
-            bail!("page {n} is out of range (document has {page_count} pages)");
+        if one_based == 0 || one_based > page_count {
+            bail!("page {one_based} is out of range (document has {page_count} pages)");
         }
-        Ok(n - 1)
+        Ok(one_based - 1)
     };
 
     let mut groups = Vec::new();
-    for group in spec.split(';').map(str::trim).filter(|g| !g.is_empty()) {
+    for group_spec in spec.split(';').map(str::trim).filter(|g| !g.is_empty()) {
         let mut pages = Vec::new();
-        for item in group.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        for item in group_spec.split(',').map(str::trim).filter(|i| !i.is_empty()) {
             match item.split_once('-') {
-                Some((a, b)) => {
-                    let (a, b) = (page(a)?, page(b)?);
-                    if a <= b {
-                        pages.extend(a..=b);
+                Some((start_str, end_str)) => {
+                    let (start, end) = (parse_page_num(start_str)?, parse_page_num(end_str)?);
+                    if start <= end {
+                        pages.extend(start..=end);
                     } else {
-                        pages.extend((b..=a).rev());
+                        pages.extend((end..=start).rev());
                     }
                 }
-                None => pages.push(page(item)?),
+                None => pages.push(parse_page_num(item)?),
             }
         }
         if !pages.is_empty() {

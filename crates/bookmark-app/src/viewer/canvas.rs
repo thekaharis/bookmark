@@ -1,0 +1,453 @@
+//! Central document canvas: page stack rendering, texture prefetch/eviction,
+//! floating page/zoom pill, password unlock prompt, and empty state.
+
+use std::path::PathBuf;
+
+use eframe::egui::emath::GuiRounding;
+use eframe::egui::{
+    self, Align, Align2, Color32, Frame, Id, Key, Layout, Margin, Order, Rect, RichText, Sense, Shadow, Stroke,
+    TextEdit, Vec2, epaint::RectShape, pos2, vec2,
+};
+
+use crate::config::Recolor;
+use crate::icons::{self, Icon};
+use crate::keys::{self, Cmd};
+use crate::links::{self, LinkClick};
+use crate::markup::{PageGeom, Request, Tool};
+use crate::tabs::{DocState, Fit};
+use crate::theme::{self, Palette, RADIUS_PAGE};
+use crate::widgets::{self, cmd_button};
+use crate::worker::{DocId, Job};
+
+use super::Viewer;
+
+/// Number of pages rendered ahead and behind the viewport so scrolling stays smooth.
+const PREFETCH_PAGES: usize = 1;
+/// Skip prefetching/retaining off-screen pages when one texture exceeds this size (deep zoom).
+const PREFETCH_MAX_BYTES: usize = 24 << 20;
+/// Maximum rendered texture edge in pixels (beyond this, deep zoom would require tiling).
+const MAX_TEX_SIDE: f32 = 8192.0;
+
+impl Viewer {
+    pub(super) fn canvas_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let canvas = ui.max_rect();
+        self.canvas_height = canvas.height();
+
+        let locked = self.tab().and_then(|t| match &t.state {
+            DocState::Locked { .. } => Some((t.id, t.path.clone(), t.name())),
+            _ => None,
+        });
+        if let Some((id, path, name)) = locked {
+            self.locked_ui(ui, p, id, path, name);
+            return;
+        }
+
+        let Some(tab) = self.tab() else {
+            self.empty_state(ui, p);
+            return;
+        };
+
+        match &tab.state {
+            DocState::Loading => {
+                let center = canvas.center() - vec2(0.0, 20.0);
+                let time = ui.input(|i| i.time);
+                icons::spinner(ui.painter(), center - vec2(0.0, 22.0), 9.0, time, p.muted);
+                ui.painter().text(
+                    center + vec2(0.0, 8.0),
+                    Align2::CENTER_CENTER,
+                    format!("Opening {}…", tab.name()),
+                    theme::mono(12.0),
+                    p.muted,
+                );
+                ui.ctx().request_repaint(); // keep the spinner animating while opening
+            }
+            DocState::Failed(err) => {
+                let center = canvas.center() - vec2(0.0, 20.0);
+                ui.painter().text(center, Align2::CENTER_CENTER, format!("Couldn't open {}", tab.name()), theme::medium(13.5), p.text);
+                ui.painter().text(center + vec2(0.0, 24.0), Align2::CENTER_CENTER, err, theme::mono(11.5), p.danger);
+            }
+            DocState::Locked { .. } => {}
+            DocState::Ready(_) => {
+                self.pages_ui(ui, p);
+                if !self.dialog_open() {
+                    self.page_pill(ui, p, canvas);
+                }
+            }
+        }
+    }
+
+    /// Password prompt displayed for an encrypted PDF.
+    fn locked_ui(&mut self, ui: &mut egui::Ui, p: &Palette, id: DocId, path: PathBuf, name: String) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let DocState::Locked { wrong, input, focus, reveal } = &mut tab.state else { return };
+        let mut input = std::mem::take(input);
+        let mut reveal = *reveal;
+        let wrong = *wrong;
+        let focus = *focus;
+        let mut unlock = false;
+        let mut close = false;
+
+        let modal = egui::Modal::new(Id::unique(("password", id)))
+            .frame(widgets::modal_frame(p, 20))
+            .backdrop_color(widgets::backdrop(p));
+        let resp = modal.show(ui.ctx(), |ui| {
+            ui.set_width(360.0);
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                icons::paint(ui.painter(), Icon::Lock, rect, p.accent);
+            });
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(&name).font(theme::medium(14.0)).color(p.text));
+                ui.add_space(3.0);
+                ui.label(RichText::new("This document is password-protected.").color(p.muted));
+            });
+            ui.add_space(14.0);
+
+            widgets::inset_well(p).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut input)
+                            .password(!reveal)
+                            .hint_text(RichText::new("Password").color(p.faint))
+                            .frame(Frame::NONE)
+                            .desired_width((ui.available_width() - 58.0).max(80.0)),
+                    );
+                    if focus {
+                        edit.request_focus();
+                    }
+                    if widgets::small_button(ui, if reveal { "Hide" } else { "Show" }, false).clicked() {
+                        reveal = !reveal;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // Reserve space for the error line so the dialog does not jump if unlocking fails.
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+            if wrong {
+                ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Incorrect password. Try again.", theme::mono(11.0), p.danger);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "Close", false).clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = !input.is_empty();
+                    if ui.add_enabled_ui(enabled, |ui| widgets::button(ui, "Unlock", true)).inner.clicked() {
+                        unlock = true;
+                    }
+                });
+            });
+            if ui.input(|i| i.key_pressed(Key::Enter)) && !input.is_empty() {
+                unlock = true;
+            }
+        });
+
+        if unlock && !input.is_empty() {
+            tab.password = Some(input.clone());
+            tab.state = DocState::Loading;
+            self.worker.open_with_password(id, path, input);
+        } else if close || resp.should_close() {
+            self.close_tab(id);
+        } else {
+            tab.state = DocState::Locked { wrong, input, focus: false, reveal };
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let rect = ui.max_rect();
+        let center = rect.center() - vec2(0.0, 30.0);
+        icons::paint(ui.painter(), Icon::Document, icons::square(center - vec2(0.0, 44.0), 44.0), p.faint);
+        ui.painter().text(center + vec2(0.0, 6.0), Align2::CENTER_CENTER, "No document open", theme::medium(14.0), p.text);
+        let open_hint = keys::quick(Cmd::Open).map_or_else(|| "Open a PDF".to_owned(), |k| format!("{k} to open"));
+        ui.painter().text(
+            center + vec2(0.0, 28.0),
+            Align2::CENTER_CENTER,
+            format!("{open_hint}, or drop PDFs anywhere"),
+            theme::mono(12.0),
+            p.muted,
+        );
+        let btn_rect = Rect::from_center_size(center + vec2(0.0, 70.0), vec2(120.0, 30.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect).layout(Layout::top_down(Align::Center)), |ui| {
+            if widgets::button(ui, "Open file", true).clicked() {
+                self.execute(ui.ctx(), Cmd::Open);
+            }
+        });
+    }
+
+    fn pages_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ppp = ui.ctx().pixels_per_point();
+        let avail = ui.available_size();
+        let Some(index) = self.active_idx() else { return };
+        let view = &self.cfg.settings.view;
+        let (page_gap, recolor_mode) = (view.page_gap, view.recolor);
+
+        let Viewer { tabs, textures, textures_for, worker, idle, markup, fill, search, .. } = self;
+        let tab = &mut tabs[index];
+
+        // Recoloured pages arrive from the worker already tinted; others use the theme's paper tint.
+        let recolor = match recolor_mode {
+            Recolor::Always => true,
+            Recolor::Dark => p.dark,
+            Recolor::Off => false,
+        }
+        .then(|| [p.recolor_paper, p.recolor_ink].map(|c| [c.r(), c.g(), c.b()]));
+        let paper_tint = if recolor.is_some() { Color32::WHITE } else { p.page_tint };
+
+        if *textures_for != Some(tab.id) {
+            // Free the previous tab's textures on tab switch.
+            textures.clear();
+            *textures_for = Some(tab.id);
+        }
+        tab.layout(avail, page_gap);
+        let (zoom, markers) = (tab.zoom, tab.markers);
+        let DocState::Ready(doc) = &tab.state else { return };
+        let page_count = doc.sizes.len();
+
+        // Per-tab scroll state: egui persists each tab's offset under its own salt.
+        let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab.id));
+        if let Some(scroll_offset) = tab.pending_scroll.take() {
+            area = area.scroll_offset(scroll_offset);
+        }
+
+        let shadow = Shadow { offset: [0, 2], blur: 14, spread: 0, color: p.shadow };
+        let tex_ref = &*textures;
+        let (tab_id, annots, fields, tab_links) = (tab.id, &tab.annots, &tab.fields, &tab.links);
+
+        let out = area.show_viewport(ui, |ui, viewport| {
+            let mut geoms = Vec::new();
+            let content = vec2(doc.content_size.x.max(viewport.width()), doc.content_size.y);
+            ui.set_min_size(content);
+            let origin = ui.max_rect().min;
+            let painter = ui.painter();
+
+            let first_page = doc.page_at(viewport.min.y);
+            let last_page = doc.page_at(viewport.max.y);
+            for page_idx in first_page..=last_page {
+                let page_size = doc.sizes[page_idx];
+                let display_size = vec2(page_size.width * zoom, page_size.height * zoom);
+                let rect = Rect::from_min_size(
+                    origin + vec2((content.x - display_size.x) / 2.0, doc.page_tops[page_idx]),
+                    display_size,
+                )
+                .round_to_pixels(ppp);
+
+                painter.add(shadow.as_shape(rect, p.radius(RADIUS_PAGE)));
+                let paper = RectShape::filled(rect, p.radius(RADIUS_PAGE), paper_tint);
+                match tex_ref.get(&page_idx) {
+                    // Stretch any stale-resolution texture until the sharp render arrives.
+                    Some(tex) => painter.add(paper.with_texture(tex.tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))),
+                    None => painter.add(paper),
+                };
+
+                // Draw place markers as margin ribbons next to their marked position.
+                for (digit, marker) in markers.iter().enumerate() {
+                    if let Some((marked_page, offset)) = marker
+                        && *marked_page == page_idx
+                    {
+                        let y = rect.min.y + offset * zoom;
+                        let badge = Rect::from_min_size(pos2(rect.min.x - 24.0, y), vec2(16.0, 20.0));
+                        marker_badge(painter, badge, digit, p);
+                    }
+                }
+
+                let base = doc.base_sizes[page_idx];
+                geoms.push(PageGeom {
+                    page: page_idx,
+                    rect,
+                    origin: (base.x0, base.y0),
+                    zoom,
+                    base_size: (base.width, base.height),
+                    view_rotation: doc.view_rotation(page_idx),
+                });
+            }
+
+            // Paint and interact with annotations, search highlights, and form fields.
+            let mut requests = markup.canvas(ui, ui.clip_rect(), &geoms, tab_id, annots, tab_links, !fill.active(), p);
+            search.paint(ui, &geoms, tab_id);
+            // Form fields are filled with the Select tool; drawing tools dismiss the spotlight.
+            if markup.tool == Tool::Select {
+                requests.extend(fill.canvas(ui, ui.clip_rect(), &geoms, tab_id, fields, p));
+            } else if fill.active()
+                && let Some((doc_id, edit)) = fill.leave_now(true)
+            {
+                requests.push(Request::Edit(doc_id, edit));
+            }
+            (first_page, last_page, viewport, requests)
+        });
+
+        let (first_page, last_page, viewport, requests) = out.inner;
+        let mut reveal = None;
+        let mut scroll_delta = 0.0;
+        let mut link_click = None;
+        for req in requests {
+            match req {
+                Request::Select(sel) => worker.select(sel),
+                Request::Edit(doc_id, edit) => worker.edit(doc_id, edit),
+                // Land about a third of the way down the viewport, measured from the page box.
+                Request::Reveal { page, top } => reveal = Some((page, (top - doc.sizes[page].y0 - avail.y * 0.35 / zoom).max(0.0))),
+                Request::Scroll(dy) => scroll_delta += dy,
+                Request::Link(click) => link_click = Some(click),
+            }
+        }
+        tab.scroll = out.state.clamped_offset();
+        tab.max_scroll = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
+        tab.current_page = doc.page_at(viewport.min.y + viewport.height() * 0.3);
+
+        // Device pixels per point for a page, capped so textures stay within MAX_TEX_SIDE.
+        let scale_of = |page: usize| {
+            let size = doc.sizes[page];
+            let scale = zoom * ppp * (MAX_TEX_SIDE / (size.width.max(size.height) * zoom * ppp)).min(1.0);
+            (scale * 100.0).round() / 100.0 // quantized to prevent tiny zoom jitter from re-rendering
+        };
+        let bytes_of = |page: usize| {
+            let scale = scale_of(page);
+            (doc.sizes[page].width * scale) as usize * (doc.sizes[page].height * scale) as usize * 4
+        };
+        // Only prefetch off-screen pages while their textures are reasonably cheap.
+        let prefetch_margin = if bytes_of(first_page) <= PREFETCH_MAX_BYTES { PREFETCH_PAGES } else { 0 };
+
+        // Prioritize visible pages nearest the viewport center, then prefetch neighbors.
+        let center_page = doc.page_at(viewport.center().y);
+        let mut render_order: Vec<usize> = (first_page..=last_page).collect();
+        render_order.sort_by_key(|&pg| pg.abs_diff(center_page));
+        // Before page 0, `wrapping_sub` produces a huge index that the bounds filter discards.
+        render_order.extend(
+            (1..=prefetch_margin)
+                .flat_map(|dist| [last_page + dist, first_page.wrapping_sub(dist)])
+                .filter(|&pg| pg < doc.sizes.len()),
+        );
+
+        let jobs: Vec<Job> = render_order
+            .into_iter()
+            .filter(|pg| !tab.failed_pages.contains(pg))
+            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg), recolor, rotation: doc.view_rotation(pg) })
+            .filter(|job| {
+                textures
+                    .get(&job.page)
+                    .is_none_or(|t| (t.scale - job.scale).abs() >= 0.01 || t.recolor != job.recolor || t.rotation != job.rotation)
+            })
+            .collect();
+        *idle = jobs.is_empty();
+        worker.want(jobs);
+
+        // Evict textures far from the viewport (one page of slack prevents scroll thrashing).
+        let keep_range = first_page.saturating_sub(prefetch_margin + 1)..=last_page + prefetch_margin + 1;
+        textures.retain(|pg, _| keep_range.contains(pg));
+
+        if let Some((page, top)) = reveal {
+            tab.jump_to(page, Some(top));
+        }
+        if scroll_delta != 0.0 {
+            tab.scroll_by(0.0, scroll_delta);
+        }
+
+        // Apply link clicks last so they can override a reveal from the same frame.
+        let mut link_error = None;
+        if let Some(click) = link_click {
+            match click {
+                LinkClick::Internal { page, top } => {
+                    let clamped_page = page.min(page_count.saturating_sub(1));
+                    tab.leap_to(clamped_page, top);
+                }
+                LinkClick::External(url) => link_error = links::open_external(&url).err(),
+            }
+        }
+        if let Some(err) = link_error {
+            self.toast(ui.ctx(), format!("Error: {err}"));
+        }
+    }
+
+    /// Floating page/zoom/rotation bar at the bottom center of the canvas.
+    fn page_pill(&mut self, ui: &mut egui::Ui, p: &Palette, canvas: Rect) {
+        let Some(index) = self.active_idx() else { return };
+        let Viewer { tabs, focus_page_input, .. } = self;
+        let tab = &mut tabs[index];
+        let Some(page_count) = tab.page_count() else { return };
+
+        let mut clicked = None;
+        egui::Area::new(Id::unique("page-pill"))
+            .order(Order::Middle) // above rendered pages, below modal dialogs
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(canvas.center().x, canvas.max.y - 14.0))
+            .show(ui.ctx(), |ui| {
+                widgets::floating_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let mut button = |ui: &mut egui::Ui, icon, label, cmd, active| {
+                            if cmd_button(ui, icon, label, cmd, active).clicked() {
+                                clicked = Some(cmd);
+                            }
+                        };
+
+                        button(ui, Icon::ChevronLeft, "Previous page", Cmd::PrevPage, false);
+                        let digits = page_count.to_string().len().max(2) as f32;
+                        let field = ui.add(
+                            TextEdit::singleline(&mut tab.page_input)
+                                .id_salt(("page-input", tab.id))
+                                .font(theme::medium(12.5))
+                                .text_color(p.text)
+                                .frame(Frame::NONE)
+                                .align(Align2::RIGHT_CENTER)
+                                .desired_width(digits * 7.8),
+                        );
+                        if std::mem::take(focus_page_input) {
+                            field.request_focus();
+                            tab.page_input.clear();
+                        }
+                        if field.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter))
+                            && let Ok(page_num) = tab.page_input.trim().parse::<usize>()
+                        {
+                            tab.leap_to(page_num.saturating_sub(1), None);
+                        }
+                        if !field.has_focus() {
+                            tab.page_input = (tab.current_page + 1).to_string();
+                        }
+                        ui.label(RichText::new(format!(" / {page_count}")).color(p.muted));
+                        button(ui, Icon::ChevronRight, "Next page", Cmd::NextPage, false);
+
+                        widgets::vertical_separator(ui);
+                        button(ui, Icon::Minus, "Zoom out", Cmd::ZoomOut, false);
+                        ui.add_sized(
+                            vec2(44.0, 24.0),
+                            egui::Label::new(RichText::new(format!("{:.0}%", tab.zoom * 100.0)).color(p.text)).selectable(false),
+                        );
+                        button(ui, Icon::Plus, "Zoom in", Cmd::ZoomIn, false);
+                        button(ui, Icon::FitWidth, "Fit width", Cmd::FitWidth, tab.fit == Fit::Width);
+
+                        widgets::vertical_separator(ui);
+                        button(ui, Icon::RotateCcw, "Rotate page counter-clockwise", Cmd::RotateCcw, false);
+                        button(ui, Icon::RotateCw, "Rotate page clockwise", Cmd::RotateCw, false);
+                        if tab.doc().is_some_and(|d| d.has_view_rotation()) {
+                            widgets::vertical_separator(ui);
+                            let tip = format!("Apply view rotation to PDF and save  {}", keys::hint(Cmd::SaveRotation));
+                            if widgets::small_button(ui, "Save rot.", true).on_hover_text(tip).clicked() {
+                                clicked = Some(Cmd::SaveRotation);
+                            }
+                        }
+                    });
+                });
+            });
+
+        if let Some(cmd) = clicked {
+            self.execute(ui.ctx(), cmd);
+        }
+    }
+}
+
+/// Draw a small ribbon badge with the marker's digit in the left page margin.
+fn marker_badge(painter: &egui::Painter, rect: Rect, digit: usize, p: &Palette) {
+    let notch = 5.0;
+    let points = vec![
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        pos2(rect.center().x, rect.max.y - notch),
+        rect.left_bottom(),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, p.accent, Stroke::NONE));
+    painter.text(pos2(rect.center().x, rect.min.y + 7.5), Align2::CENTER_CENTER, digit.to_string(), theme::medium(10.5), p.accent_text);
+}

@@ -4,27 +4,34 @@
 //! operation and is saved incrementally like any other edit. View rotation is
 //! applied only while rendering, so the file stays untouched.
 
-use anyhow::{bail, Result};
-use mupdf::{Colorspace, Device, Matrix, Pixmap};
+use anyhow::{Result, bail};
+use mupdf::Matrix;
 
-use crate::doc::{rendered_page, Doc, PageSize, RenderedPage};
+use crate::doc::{Doc, PageSize, RenderedPage, validate_page_index};
 
-/// Normalise a rotation to `0 | 90 | 180 | 270` degrees, clockwise.
+/// Normalize a clockwise rotation angle to `0 | 90 | 180 | 270` degrees.
 ///
-/// Any multiple of 90 is accepted (including negatives, as for "rotate left");
-/// callers that take arbitrary user input check the multiple-of-90 rule first.
-pub fn normalize_rotation(deg: i32) -> i32 {
-    deg.rem_euclid(360)
+/// Any multiple of 90 is accepted (including negative angles for counter-clockwise
+/// turns); callers accepting arbitrary input should call [`validate_rotation_degrees`] first.
+pub fn normalize_rotation(degrees: i32) -> i32 {
+    degrees.rem_euclid(360)
+}
+
+/// Ensure `degrees` is a multiple of 90.
+pub(crate) fn validate_rotation_degrees(degrees: i32) -> Result<()> {
+    if degrees % 90 != 0 {
+        bail!("rotation must be a multiple of 90 degrees (got {degrees})");
+    }
+    Ok(())
 }
 
 impl Doc {
-    /// Current size of one page, with its PDF rotation applied.
+    /// Current size of one page, with its PDF `/Rotate` applied.
     pub fn page_size(&self, page: usize) -> Result<PageSize> {
-        let b = self.inner.load_page(page as i32)?.bounds()?;
-        Ok(PageSize { width: b.width(), height: b.height(), x0: b.x0, y0: b.y0 })
+        Ok(PageSize::from_rect(self.inner.load_page(page as i32)?.bounds()?))
     }
 
-    /// The page's current PDF `/Rotate`, normalised to `0 | 90 | 180 | 270`.
+    /// The page's current PDF `/Rotate`, normalized to `0 | 90 | 180 | 270`.
     pub fn page_rotation(&self, page: usize) -> Result<i32> {
         Ok(normalize_rotation(self.inner.load_pdf_page(page as i32)?.rotation()?))
     }
@@ -32,18 +39,17 @@ impl Doc {
     /// Permanently rotate pages by the given clockwise deltas, grouped into one
     /// undoable operation. Returns the sorted, deduplicated pages that changed.
     ///
-    /// Rotating changes page space, so those pages' cached structured text is
-    /// dropped: a later selection must not reuse coordinates from before.
+    /// Rotating changes page space, so affected pages' cached structured text is
+    /// invalidated so later selections never reuse stale coordinates.
     pub fn rotate_pages(&mut self, changes: &[(usize, i32)]) -> Result<Vec<usize>> {
-        if let Some(&(_, deg)) = changes.iter().find(|&&(_, deg)| deg % 90 != 0) {
-            bail!("rotation must be a multiple of 90 degrees (got {deg})");
+        let page_count = self.page_count()?;
+        for &(page, degrees) in changes {
+            validate_rotation_degrees(degrees)?;
+            validate_page_index(page, page_count)?;
         }
-        let count = self.page_count()?;
-        if let Some(&(page, _)) = changes.iter().find(|&&(page, _)| page >= count) {
-            bail!("page {} is out of range (document has {count} pages)", page + 1);
-        }
-        // A full turn (or no change at all) is not an edit.
-        let effective: Vec<(usize, i32)> = changes.iter().copied().filter(|&(_, deg)| deg.rem_euclid(360) != 0).collect();
+
+        // Ignore full turns (multiples of 360°) so no-op rotations don't dirty the file.
+        let effective: Vec<(usize, i32)> = changes.iter().copied().filter(|&(_, deg)| normalize_rotation(deg) != 0).collect();
         if effective.is_empty() {
             return Ok(Vec::new());
         }
@@ -52,44 +58,36 @@ impl Doc {
             for &(page, delta) in &effective {
                 let mut pdf_page = doc.inner.load_pdf_page(page as i32)?;
                 let current = pdf_page.rotation()?;
-                pdf_page.set_rotation((current + delta).rem_euclid(360))?;
+                pdf_page.set_rotation(normalize_rotation(current + delta))?;
             }
             Ok(())
         })?;
 
-        let mut changed: Vec<usize> = effective.iter().map(|&(page, _)| page).collect();
-        changed.sort_unstable();
-        changed.dedup();
-        self.stext.borrow_mut().retain(|(page, _)| !changed.contains(page));
-        Ok(changed)
+        let mut changed_pages: Vec<usize> = effective.iter().map(|&(page, _)| page).collect();
+        changed_pages.sort_unstable();
+        changed_pages.dedup();
+        self.text_page_cache.borrow_mut().retain(|(page, _)| !changed_pages.contains(page));
+        Ok(changed_pages)
     }
 
-    /// Render one page exactly like [`Doc::render`], then rotate the resulting
-    /// image clockwise by `extra_rotation` degrees (`0 | 90 | 180 | 270`).
+    /// Render one page like [`Doc::render`], additionally rotated clockwise by
+    /// `extra_rotation` degrees (`0 | 90 | 180 | 270`).
     ///
-    /// The page is rasterised once at full scale in the rotated orientation, so
-    /// the result is as sharp as an unrotated render and the width and height
-    /// swap for quarter turns.
+    /// Rasterizes once at full scale in the rotated orientation so text stays
+    /// crisp and width/height swap cleanly for quarter turns.
     pub fn render_rotated(&self, page: usize, scale: f32, extra_rotation: i32) -> Result<RenderedPage> {
+        validate_rotation_degrees(extra_rotation)?;
         let rotation = normalize_rotation(extra_rotation);
         if rotation == 0 {
             return self.render(page, scale);
         }
-        if rotation % 90 != 0 {
-            bail!("rotation must be a multiple of 90 degrees (got {extra_rotation})");
-        }
 
-        let page = self.inner.load_page(page as i32)?;
-        // Rotate first, then scale: `Matrix` transforms row vectors, so
-        // `rotate · scale` means "rotate the page, then scale the result".
-        // In MuPDF's top-down space `new_rotate(90)` turns content clockwise.
-        let mut ctm = Matrix::new_rotate(rotation as f32);
-        ctm.concat(Matrix::new_scale(scale, scale));
-
-        let mut pix = Pixmap::new_with_rect(&Colorspace::device_rgb(), page.bounds()?.transform(&ctm).round(), true)?;
-        pix.clear_with(255)?;
-        page.run(&Device::from_pixmap(&pix)?, &ctm)?;
-        Ok(rendered_page(&pix))
+        // Rotate first, then scale: MuPDF transforms row vectors, so
+        // `rotate · scale` rotates the page before scaling. In MuPDF's top-down
+        // coordinate space, positive angles turn content clockwise.
+        let mut transform = Matrix::new_rotate(rotation as f32);
+        transform.concat(Matrix::new_scale(scale, scale));
+        self.render_with_matrix(page, transform)
     }
 }
 

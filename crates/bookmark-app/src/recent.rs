@@ -1,20 +1,21 @@
-//! Recently opened files: where you were, and your markers, per file.
-//! (The dialog that lists them lives in `finder.rs`.)
+//! Recently opened files: reading position and markers, persisted per file.
+//! (The quick-open dialog that lists them lives in `finder`.)
 //!
-//! Stored as one small tab-separated text file in the platform's app-data
-//! folder (`~/Library/Application Support/Bookmark/recent.tsv` on macOS):
+//! Stored as a plain tab-separated text file in the platform's app-data folder
+//! (`~/Library/Application Support/Bookmark/recent.tsv` on macOS):
 //!
 //! ```text
 //! path <TAB> opened (unix secs) <TAB> page <TAB> page count <TAB> markers ("0:12:40.5,3:80:0")
 //! ```
-//! No serialization crates needed, and it stays readable by hand.
+//!
+//! No serialization crate is needed, and the file remains human-readable.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-
-/// A position in a document: page index and offset from the page top, in points.
+/// A reading position in a document: `(page_index, offset_from_page_top_pt)`.
 pub type Pos = (usize, f32);
+/// Up to 10 WordStar-style place markers (`^K 0–9` sets, `^Q 0–9` jumps).
 pub type Markers = [Option<Pos>; 10];
 
 #[derive(Clone, Debug)]
@@ -30,7 +31,7 @@ pub struct RecentStore {
     pub entries: Vec<Recent>,
     file: Option<PathBuf>,
     dirty: bool,
-    /// How many entries to keep (a setting).
+    /// Maximum number of recent entries to retain (user setting).
     pub limit: usize,
 }
 
@@ -40,9 +41,10 @@ impl Default for RecentStore {
     }
 }
 
+/// Platform-specific app-data directory (`BOOKMARK_DATA_DIR` overrides).
 pub fn data_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("BOOKMARK_DATA_DIR") {
-        return Some(d.into());
+    if let Some(dir) = std::env::var_os("BOOKMARK_DATA_DIR") {
+        return Some(dir.into());
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {
@@ -50,33 +52,41 @@ pub fn data_dir() -> Option<PathBuf> {
     } else if cfg!(windows) {
         std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Bookmark"))
     } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or(home.map(|h| h.join(".local/share"))).map(|d| d.join("bookmark"))
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".local/share")))
+            .map(|d| d.join("bookmark"))
     }
 }
 
-pub fn now() -> u64 {
+/// Current Unix timestamp in seconds.
+pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl RecentStore {
     pub fn load() -> Self {
-        let file = data_dir().map(|d| d.join("recent.tsv"));
-        let entries = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.lines().filter_map(parse).collect()).unwrap_or_default();
+        let file = data_dir().map(|dir| dir.join("recent.tsv"));
+        let entries = file
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| text.lines().filter_map(parse_entry).collect())
+            .unwrap_or_default();
         Self { entries, file, dirty: false, limit: 60 }
     }
 
     pub fn get(&self, path: &Path) -> Option<&Recent> {
-        self.entries.iter().find(|e| e.path == path)
+        self.entries.iter().find(|entry| entry.path == path)
     }
 
-    /// Record that `path` was just opened, moving it to the top.
-    pub fn touch(&mut self, path: &Path, pages: usize) {
+    /// Record that `path` was just opened, moving it to the top of the list.
+    pub fn touch(&mut self, path: &Path, page_count: usize) {
         let mut entry = match self.entries.iter().position(|e| e.path == path) {
-            Some(i) => self.entries.remove(i),
-            None => Recent { path: path.to_owned(), opened: 0, page: 0, pages, markers: [None; 10] },
+            Some(idx) => self.entries.remove(idx),
+            None => Recent { path: path.to_owned(), opened: 0, page: 0, pages: page_count, markers: [None; 10] },
         };
-        entry.opened = now();
-        entry.pages = pages;
+        entry.opened = unix_now();
+        entry.pages = page_count;
         self.entries.insert(0, entry);
         self.entries.truncate(self.limit);
         self.dirty = true;
@@ -96,131 +106,153 @@ impl RecentStore {
         }
     }
 
-    /// Remember the reading position and markers of an open document.
+    /// Update the saved reading page and markers for an open document.
     pub fn update(&mut self, path: &Path, page: usize, markers: &Markers) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.path == path)
-            && (e.page != page || e.markers != *markers)
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == path)
+            && (entry.page != page || entry.markers != *markers)
         {
-            e.page = page;
-            e.markers = *markers;
+            entry.page = page;
+            entry.markers = *markers;
             self.dirty = true;
         }
     }
 
     pub fn remove(&mut self, path: &Path) {
-        self.entries.retain(|e| e.path != path);
+        self.entries.retain(|entry| entry.path != path);
         self.dirty = true;
     }
 
-    /// Write to disk if anything changed (atomic: temp file + rename).
+    /// Atomically persist to disk if anything changed since the last save.
     pub fn save(&mut self) {
         let Some(file) = &self.file else { return };
         if !self.dirty {
             return;
         }
-        let mut out = String::new();
-        for e in &self.entries {
-            let p = e.path.to_string_lossy();
-            if p.contains(['\t', '\n']) {
+        let mut serialized = String::new();
+        for entry in &self.entries {
+            let path_str = entry.path.to_string_lossy();
+            if path_str.contains(['\t', '\n']) {
                 continue;
             }
-            let markers: Vec<String> =
-                e.markers.iter().enumerate().filter_map(|(i, m)| m.map(|(pg, off)| format!("{i}:{pg}:{off:.1}"))).collect();
-            out.push_str(&format!("{p}\t{}\t{}\t{}\t{}\n", e.opened, e.page, e.pages, markers.join(",")));
+            let markers: Vec<String> = entry
+                .markers
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, pos)| pos.map(|(page, offset)| format!("{slot}:{page}:{offset:.1}")))
+                .collect();
+            serialized.push_str(&format!(
+                "{path_str}\t{}\t{}\t{}\t{}\n",
+                entry.opened,
+                entry.page,
+                entry.pages,
+                markers.join(",")
+            ));
         }
-        let ok = file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && {
-            let tmp = file.with_extension("tmp");
-            std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, file).is_ok()
+
+        let wrote_ok = file.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && {
+            let temp_path = file.with_extension("tmp");
+            std::fs::write(&temp_path, serialized).is_ok() && std::fs::rename(&temp_path, file).is_ok()
         };
-        if ok {
+        if wrote_ok {
             self.dirty = false;
         }
     }
 }
 
-fn parse(line: &str) -> Option<Recent> {
-    let mut f = line.split('\t');
-    let path = PathBuf::from(f.next()?);
-    let opened = f.next()?.parse().ok()?;
-    let page = f.next()?.parse().ok()?;
-    let pages = f.next()?.parse().ok()?;
+fn parse_entry(line: &str) -> Option<Recent> {
+    let mut fields = line.split('\t');
+    let path = PathBuf::from(fields.next()?);
+    let opened = fields.next()?.parse().ok()?;
+    let page = fields.next()?.parse().ok()?;
+    let pages = fields.next()?.parse().ok()?;
     let mut markers = [None; 10];
-    for m in f.next().unwrap_or("").split(',').filter(|m| !m.is_empty()) {
-        let mut parts = m.split(':');
-        let (Some(i), Some(pg), Some(off)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        if let (Ok(i), Ok(pg), Ok(off)) = (i.parse::<usize>(), pg.parse(), off.parse()) && i < 10 {
-            markers[i] = Some((pg, off));
+    for token in fields.next().unwrap_or("").split(',').filter(|m| !m.is_empty()) {
+        let mut parts = token.split(':');
+        let (Some(slot), Some(page_str), Some(offset_str)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(slot), Ok(pg), Ok(offset)) = (slot.parse::<usize>(), page_str.parse(), offset_str.parse())
+            && slot < 10
+        {
+            markers[slot] = Some((pg, offset));
         }
     }
     Some(Recent { path, opened, page, pages, markers })
 }
 
-/// The documents open when Bookmark quit, in tab order, and which one was
-/// active: `session.txt` in the data folder, one path per line, the active
-/// one marked with a leading `*`.
+/// Persist the documents open at quit time in tab order (`session.txt` in the
+/// app-data folder, one path per line, with `*` marking the active tab).
 pub fn save_session(paths: &[&Path], active: Option<usize>) {
     let Some(dir) = data_dir() else { return };
-    let text: String = paths.iter().enumerate().map(|(i, p)| format!("{}{}\n", if Some(i) == active { "*" } else { "" }, p.display())).collect();
+    let text: String = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| format!("{}{}\n", if Some(idx) == active { "*" } else { "" }, path.display()))
+        .collect();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join("session.txt"), text);
 }
 
-/// The last session's documents (those that still exist), and the active one's index.
+/// Load the last session's documents (filtering out deleted files) and the active tab index.
 pub fn load_session() -> (Vec<PathBuf>, Option<usize>) {
-    let text = data_dir().and_then(|d| std::fs::read_to_string(d.join("session.txt")).ok()).unwrap_or_default();
+    let text = data_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("session.txt")).ok())
+        .unwrap_or_default();
     let mut paths = Vec::new();
     let mut active = None;
     for line in text.lines().filter(|l| !l.is_empty()) {
-        let (star, p) = match line.strip_prefix('*') {
-            Some(p) => (true, p),
+        let (is_active, raw_path) = match line.strip_prefix('*') {
+            Some(rest) => (true, rest),
             None => (false, line),
         };
-        let p = PathBuf::from(p);
-        if p.exists() {
-            if star {
+        let path = PathBuf::from(raw_path);
+        if path.exists() {
+            if is_active {
                 active = Some(paths.len());
             }
-            paths.push(p);
+            paths.push(path);
         }
     }
     (paths, active)
 }
 
-/// "just now", "12 min ago", "yesterday", "2026-03-14".
-pub fn ago(then: u64, now: u64) -> String {
-    let s = now.saturating_sub(then);
-    match s {
+/// Format a past Unix timestamp as a human-friendly relative label
+/// (`"just now"`, `"12 min ago"`, `"yesterday"`, or `"2026-03-14"`).
+pub fn relative_time(then: u64, now: u64) -> String {
+    let elapsed_secs = now.saturating_sub(then);
+    match elapsed_secs {
         0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", s / 60),
-        3600..86_400 => format!("{} h ago", s / 3600),
+        60..3600 => format!("{} min ago", elapsed_secs / 60),
+        3600..86_400 => format!("{} h ago", elapsed_secs / 3600),
         86_400..172_800 => "yesterday".into(),
-        172_800..604_800 => format!("{} days ago", s / 86_400),
+        172_800..604_800 => format!("{} days ago", elapsed_secs / 86_400),
         _ => {
-            let (y, m, d) = civil_from_days((then / 86_400) as i64);
-            format!("{y}-{m:02}-{d:02}")
+            let (year, month, day) = civil_from_days((then / 86_400) as i64);
+            format!("{year}-{month:02}-{day:02}")
         }
     }
 }
 
-/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+/// Convert days since 1970-01-01 to `(year, month, day)` using Howard Hinnant's algorithm.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let shifted = days_since_epoch + 719_468; // shift epoch from 1970-01-01 to 0000-03-01
+    let era = shifted.div_euclid(146_097); // 400-year Gregorian cycle
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * march_month + 2) / 5 + 1) as u32;
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
-/// `/Users/me/Documents` → `~/Documents`.
-pub fn tilde(p: &Path) -> String {
-    let s = p.display().to_string();
+/// Replace a leading `$HOME` prefix with `~` (e.g. `/Users/me/Documents` → `~/Documents`).
+pub fn shorten_home(path: &Path) -> String {
+    let display = path.display().to_string();
     match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && s.starts_with(&h) => format!("~{}", &s[h.len()..]),
-        _ => s,
+        Ok(home) if !home.is_empty() && display.starts_with(&home) => format!("~{}", &display[home.len()..]),
+        _ => display,
     }
 }
 
@@ -230,22 +262,22 @@ mod tests {
 
     #[test]
     fn roundtrip_line() {
-        let mut m = [None; 10];
-        m[0] = Some((12, 40.5));
-        m[3] = Some((80, 0.0));
-        let e = Recent { path: "/a/b.pdf".into(), opened: 1_700_000_000, page: 7, pages: 99, markers: m };
-        let line = format!("/a/b.pdf\t{}\t7\t99\t0:12:40.5,3:80:0.0", e.opened);
-        let back = parse(&line).unwrap();
-        assert_eq!(back.page, 7);
-        assert_eq!(back.pages, 99);
-        assert_eq!(back.markers, m);
+        let mut markers = [None; 10];
+        markers[0] = Some((12, 40.5));
+        markers[3] = Some((80, 0.0));
+        let entry = Recent { path: "/a/b.pdf".into(), opened: 1_700_000_000, page: 7, pages: 99, markers };
+        let line = format!("/a/b.pdf\t{}\t7\t99\t0:12:40.5,3:80:0.0", entry.opened);
+        let parsed = parse_entry(&line).unwrap();
+        assert_eq!(parsed.page, 7);
+        assert_eq!(parsed.pages, 99);
+        assert_eq!(parsed.markers, markers);
     }
 
     #[test]
     fn dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_000), (2024, 10, 4));
-        assert_eq!(ago(100, 130), "just now");
-        assert_eq!(ago(0, 3 * 3600), "3 h ago");
+        assert_eq!(relative_time(100, 130), "just now");
+        assert_eq!(relative_time(0, 3 * 3600), "3 h ago");
     }
 }

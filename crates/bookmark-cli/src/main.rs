@@ -1,12 +1,12 @@
-//! `bm` — headless companion to the Bookmark viewer. Handy for scripting and
-//! for testing the core engine without the GUI.
+//! `bm` — headless companion to the Bookmark viewer.
+//! Handy for scripting and for exercising `bookmark-core` without the GUI.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use bookmark_core::{DEFAULT_CACHE_BYTES, Doc, merge, parse_ranges, split_with_password};
+use bookmark_core::{DEFAULT_CACHE_BYTES, Doc, merge, parse_ranges, rotate_with_password, split_with_password};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -16,11 +16,11 @@ struct Cli {
     #[arg(long, global = true)]
     password: Option<String>,
     #[command(subcommand)]
-    cmd: Cmd,
+    command: Command,
 }
 
 #[derive(Subcommand)]
-enum Cmd {
+enum Command {
     /// Show document metadata.
     Info { file: PathBuf },
     /// Print the table of contents (chapters / bookmarks).
@@ -74,113 +74,149 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match run(cli.cmd, cli.password.as_deref(), &mut io::stdout().lock()) {
-        // `bm toc big.pdf | head` closes the pipe early; that's not an error.
-        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
+    match run(cli.command, cli.password.as_deref(), &mut io::stdout().lock()) {
+        // `bm toc big.pdf | head` closes the pipe early; treat that as normal exit.
+        Err(err) if err.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
         other => other,
     }
 }
 
-fn run(cmd: Cmd, password: Option<&str>, out: &mut impl Write) -> Result<()> {
-    match cmd {
-        Cmd::Info { file } => {
-            let m = Doc::open_with_password(&file, password)?.metadata()?;
-            let size = format!("{:.1} MB", m.file_size as f64 / 1e6);
-            let rows = [
-                ("Title", m.title.as_str()),
-                ("Author", &m.author),
-                ("Subject", &m.subject),
-                ("Keywords", &m.keywords),
-                ("Creator", &m.creator),
-                ("Producer", &m.producer),
-                ("Created", &m.creation_date),
-                ("Modified", &m.mod_date),
-                ("Format", &m.format),
-                ("Encryption", &m.encryption),
-                ("Size", &size),
-                ("Pages", &m.page_count.to_string()),
-                ("Form", if m.has_form { "yes" } else { "no" }),
-            ];
-            for (k, v) in rows.iter().filter(|(_, v)| !v.is_empty()) {
-                writeln!(out, "{k:<11} {v}")?;
-            }
+fn run(command: Command, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+    match command {
+        Command::Info { file } => cmd_info(&file, password, out),
+        Command::Toc { file } => cmd_toc(&file, password, out),
+        Command::Merge { output, inputs } => cmd_merge(&inputs, &output, out),
+        Command::Split { file, ranges, out_dir } => cmd_split(&file, &ranges, &out_dir, password, out),
+        Command::Rotate { file, degrees, pages, output } => {
+            cmd_rotate(&file, degrees, pages.as_deref(), output.as_deref(), password, out)
         }
-        Cmd::Toc { file } => {
-            let toc = Doc::open_with_password(&file, password)?.outline()?;
-            if toc.is_empty() {
-                writeln!(out, "(no outline)")?;
-            }
-            for item in toc {
-                let target = item.page.map(|p| format!("p.{}", p + 1)).or(item.uri).unwrap_or_default();
-                writeln!(out, "{}{}  {target}", "  ".repeat(item.depth), item.title)?;
-            }
-        }
-        Cmd::Merge { output, inputs } => {
-            let n = merge(&inputs, &output)?;
-            writeln!(out, "wrote {} ({n} pages)", output.display())?;
-        }
-        Cmd::Split { file, ranges, out_dir } => {
-            let groups = parse_ranges(&ranges, Doc::open_with_password(&file, password)?.page_count()?)?;
-            std::fs::create_dir_all(&out_dir)?;
-            for p in split_with_password(&file, &groups, &out_dir, password)? {
-                writeln!(out, "wrote {}", p.display())?;
-            }
-        }
-        Cmd::Rotate { file, degrees, pages, output } => {
-            if degrees % 90 != 0 {
-                bail!("--degrees must be a multiple of 90 (got {degrees})");
-            }
-            let count = Doc::open_with_password(&file, password)?.page_count()?;
-            let pages: Option<Vec<usize>> = match pages {
-                Some(spec) => Some(parse_ranges(&spec, count)?.into_iter().flatten().collect()),
-                None => None,
-            };
-            let changed = bookmark_core::rotate_with_password(&file, pages.as_deref(), degrees, output.as_deref(), password)?;
-            let target = output.as_deref().unwrap_or(&file);
-            writeln!(out, "rotated {changed} page(s) in {}", target.display())?;
-        }
-        Cmd::Render { file, page, scale, output } => {
-            let doc = Doc::open_with_password(&file, password)?;
-            let t = Instant::now();
-            let r = doc.render(page.saturating_sub(1), scale)?;
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            let mut ppm = format!("P6\n{} {}\n255\n", r.width, r.height).into_bytes();
-            ppm.extend(r.rgba.as_chunks::<4>().0.iter().flat_map(|px| &px[..3])); // PPM has no alpha
-            std::fs::write(&output, ppm)?;
-            writeln!(out, "rendered {}x{} in {ms:.1} ms -> {}", r.width, r.height, output.display())?;
-        }
-        Cmd::Bench { file, scale, cache_mb } => {
-            if cache_mb > 0 {
-                bookmark_core::set_thread_cache_limit(cache_mb << 20);
-            }
-            let t0 = Instant::now();
-            let doc = Doc::open_with_password(&file, password)?;
-            let pages = doc.page_sizes()?.len();
-            let open_ms = t0.elapsed().as_secs_f64() * 1e3;
-            if pages == 0 {
-                bail!("{} has no pages", file.display());
-            }
-            let mut times: Vec<f64> = (0..pages)
-                .map(|i| {
-                    let t = Instant::now();
-                    doc.render(i, scale).map(|_| t.elapsed().as_secs_f64() * 1e3)
-                })
-                .collect::<Result<_>>()?;
-            times.sort_by(f64::total_cmp);
-            let sum: f64 = times.iter().sum();
-            let pct = |q: f64| times[((pages - 1) as f64 * q) as usize];
-            writeln!(out, "pages        {pages}")?;
-            writeln!(out, "open+sizes   {open_ms:.1} ms")?;
-            writeln!(out, "render total {sum:.0} ms  (scale {scale}, cache {cache_mb} MB)")?;
-            writeln!(
-                out,
-                "per page     mean {:.1}  p50 {:.1}  p95 {:.1}  max {:.1} ms",
-                sum / pages as f64,
-                pct(0.5),
-                pct(0.95),
-                pct(1.0)
-            )?;
-        }
+        Command::Render { file, page, scale, output } => cmd_render(&file, page, scale, &output, password, out),
+        Command::Bench { file, scale, cache_mb } => cmd_bench(&file, scale, cache_mb, password, out),
     }
+}
+
+fn cmd_info(file: &Path, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+    let meta = Doc::open_with_password(file, password)?.metadata()?;
+    let size = format!("{:.1} MB", meta.file_size as f64 / 1e6);
+    let pages = meta.page_count.to_string();
+    let rows = [
+        ("Title", meta.title.as_str()),
+        ("Author", &meta.author),
+        ("Subject", &meta.subject),
+        ("Keywords", &meta.keywords),
+        ("Creator", &meta.creator),
+        ("Producer", &meta.producer),
+        ("Created", &meta.creation_date),
+        ("Modified", &meta.mod_date),
+        ("Format", &meta.format),
+        ("Encryption", &meta.encryption),
+        ("Size", &size),
+        ("Pages", &pages),
+        ("Form", if meta.has_form { "yes" } else { "no" }),
+    ];
+    for (label, value) in rows.iter().filter(|(_, value)| !value.is_empty()) {
+        writeln!(out, "{label:<11} {value}")?;
+    }
+    Ok(())
+}
+
+fn cmd_toc(file: &Path, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+    let outline = Doc::open_with_password(file, password)?.outline()?;
+    if outline.is_empty() {
+        writeln!(out, "(no outline)")?;
+        return Ok(());
+    }
+    for item in outline {
+        let target = item.page.map(|p| format!("p.{}", p + 1)).or(item.uri).unwrap_or_default();
+        writeln!(out, "{}{}  {target}", "  ".repeat(item.depth), item.title)?;
+    }
+    Ok(())
+}
+
+fn cmd_merge(inputs: &[PathBuf], output: &Path, out: &mut impl Write) -> Result<()> {
+    let page_count = merge(inputs, output)?;
+    writeln!(out, "wrote {} ({page_count} pages)", output.display())?;
+    Ok(())
+}
+
+fn cmd_split(file: &Path, ranges: &str, out_dir: &Path, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+    let page_count = Doc::open_with_password(file, password)?.page_count()?;
+    let groups = parse_ranges(ranges, page_count)?;
+    std::fs::create_dir_all(out_dir)?;
+    for written_path in split_with_password(file, &groups, out_dir, password)? {
+        writeln!(out, "wrote {}", written_path.display())?;
+    }
+    Ok(())
+}
+
+fn cmd_rotate(
+    file: &Path,
+    degrees: i32,
+    pages_spec: Option<&str>,
+    output: Option<&Path>,
+    password: Option<&str>,
+    out: &mut impl Write,
+) -> Result<()> {
+    if degrees % 90 != 0 {
+        bail!("--degrees must be a multiple of 90 (got {degrees})");
+    }
+    let page_count = Doc::open_with_password(file, password)?.page_count()?;
+    let pages: Option<Vec<usize>> = match pages_spec {
+        Some(spec) => Some(parse_ranges(spec, page_count)?.into_iter().flatten().collect()),
+        None => None,
+    };
+    let changed = rotate_with_password(file, pages.as_deref(), degrees, output, password)?;
+    let target = output.unwrap_or(file);
+    writeln!(out, "rotated {changed} page(s) in {}", target.display())?;
+    Ok(())
+}
+
+fn cmd_render(file: &Path, page: usize, scale: f32, output: &Path, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+    let doc = Doc::open_with_password(file, password)?;
+    let started = Instant::now();
+    let rendered = doc.render(page.saturating_sub(1), scale)?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+
+    // Binary PPM (P6) stores RGB without alpha.
+    let mut ppm = format!("P6\n{} {}\n255\n", rendered.width, rendered.height).into_bytes();
+    ppm.extend(rendered.rgba.as_chunks::<4>().0.iter().flat_map(|px| &px[..3]));
+    std::fs::write(output, ppm)?;
+    writeln!(out, "rendered {}x{} in {elapsed_ms:.1} ms -> {}", rendered.width, rendered.height, output.display())?;
+    Ok(())
+}
+
+fn cmd_bench(file: &Path, scale: f32, cache_mb: usize, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+    if cache_mb > 0 {
+        bookmark_core::set_thread_cache_limit(cache_mb << 20);
+    }
+    let open_started = Instant::now();
+    let doc = Doc::open_with_password(file, password)?;
+    let page_count = doc.page_sizes()?.len();
+    let open_ms = open_started.elapsed().as_secs_f64() * 1e3;
+    if page_count == 0 {
+        bail!("{} has no pages", file.display());
+    }
+
+    let mut page_times_ms: Vec<f64> = (0..page_count)
+        .map(|page| {
+            let started = Instant::now();
+            doc.render(page, scale).map(|_| started.elapsed().as_secs_f64() * 1e3)
+        })
+        .collect::<Result<_>>()?;
+    page_times_ms.sort_by(f64::total_cmp);
+
+    let total_ms: f64 = page_times_ms.iter().sum();
+    let percentile = |fraction: f64| page_times_ms[((page_count - 1) as f64 * fraction) as usize];
+    writeln!(out, "pages        {page_count}")?;
+    writeln!(out, "open+sizes   {open_ms:.1} ms")?;
+    writeln!(out, "render total {total_ms:.0} ms  (scale {scale}, cache {cache_mb} MB)")?;
+    writeln!(
+        out,
+        "per page     mean {:.1}  p50 {:.1}  p95 {:.1}  max {:.1} ms",
+        total_ms / page_count as f64,
+        percentile(0.5),
+        percentile(0.95),
+        percentile(1.0)
+    )?;
     Ok(())
 }

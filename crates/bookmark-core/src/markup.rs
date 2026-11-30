@@ -1,24 +1,25 @@
 //! Annotations: listing, highlighting, ink drawing, deleting, undo/redo and saving.
 //!
-//! Everything is a real PDF annotation, so other readers show it too.
-//! Coordinates are MuPDF page space: points, origin at the page box's top-left
-//! corner (see `PageSize::x0/y0`), y pointing down, rotation applied, the same
-//! space pages are rendered in.
+//! Everything is stored as a standard PDF annotation so other readers show it too.
+//! Coordinates are in MuPDF page space: points, origin at the page box's top-left
+//! corner (see [`PageSize::x0`]/[`PageSize::y0`]), y pointing down, rotation applied —
+//! the same space pages are rendered in.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use mupdf::pdf::{PdfAnnotation, PdfAnnotationType, PdfPage, PdfWriteOptions};
-use mupdf::text_page::{TextBlockType, TextPageFlags};
 use mupdf::TextPage;
 use mupdf::color::AnnotationColor;
+use mupdf::pdf::{Encryption, PdfAnnotation, PdfAnnotationType, PdfPage, PdfWriteOptions};
+use mupdf::text_page::TextPageFlags;
 use mupdf_sys::{pdf_can_redo, pdf_can_undo, pdf_redo, pdf_undo};
 
 use crate::doc::{Doc, PageSize};
 use crate::ffi;
+use crate::fs_util::{FileStamp, TempFile, atomic_write, path_to_str, resolve_target, same_file};
 
 pub type Point = (f32, f32);
-/// Four corners, in MuPDF's order: upper-left, upper-right, lower-left, lower-right.
+/// Four corners in MuPDF's order: upper-left, upper-right, lower-left, lower-right.
 pub type Quad = [Point; 4];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +52,10 @@ impl AnnotKind {
         }
     }
 
-    fn of(t: PdfAnnotationType) -> Option<Self> {
+    fn from_pdf_type(annot_type: PdfAnnotationType) -> Option<Self> {
         use PdfAnnotationType as T;
-        Some(match t {
-            // Not user markup: links, form fields, popups belonging to other annotations.
+        Some(match annot_type {
+            // Not user markup: links, form fields, and popups attached to other annotations.
             T::Link | T::Widget | T::Popup => return None,
             T::Highlight => AnnotKind::Highlight,
             T::Underline => AnnotKind::Underline,
@@ -96,7 +97,7 @@ pub struct PageInfo {
 
 #[derive(Debug, Clone)]
 pub struct Annot {
-    /// PDF object number: stable for the annotation's lifetime.
+    /// PDF object number: stable for the annotation's lifetime (until a full rewrite).
     pub id: i32,
     pub page: usize,
     pub kind: AnnotKind,
@@ -108,17 +109,17 @@ pub struct Annot {
 }
 
 impl Doc {
-    /// Page sizes, user annotations and form fields, in one pass over the pages.
+    /// Page sizes, user annotations, form fields, and links in one pass over the pages.
     pub fn page_info(&self) -> Result<PageInfo> {
-        let n = self.inner.page_count()?;
-        let mut info = PageInfo { sizes: Vec::with_capacity(n as usize), ..Default::default() };
-        for i in 0..n {
-            let page = self.inner.load_pdf_page(i)?;
-            let b = page.bounds()?;
-            info.sizes.push(PageSize { width: b.width(), height: b.height(), x0: b.x0, y0: b.y0 });
-            info.annots.extend(page_annots(&page, i as usize)?);
-            info.fields.extend(crate::forms::page_fields(&page, i as usize)?);
-            info.links.extend(crate::links::page_links(&page, i as usize)?);
+        let count = self.inner.page_count()?;
+        let mut info = PageInfo { sizes: Vec::with_capacity(count as usize), ..Default::default() };
+        for idx in 0..count {
+            let page = self.inner.load_pdf_page(idx)?;
+            let page_index = idx as usize;
+            info.sizes.push(PageSize::from_rect(page.bounds()?));
+            info.annots.extend(page_annots(&page, page_index)?);
+            info.fields.extend(crate::forms::page_fields(&page, page_index)?);
+            info.links.extend(crate::links::page_links(&page, page_index)?);
         }
         Ok(info)
     }
@@ -127,17 +128,18 @@ impl Doc {
         page_annots(&self.inner.load_pdf_page(page as i32)?, page)
     }
 
-    /// Text selection from `a` to `b` in reading order: the quads to highlight
-    /// and the selected text.
-    pub fn select(&self, page: usize, a: Point, b: Point) -> Result<(Vec<Quad>, String)> {
-        let sel = self.select_text((page, a), (page, b), crate::text::Snap::Chars)?;
-        let quads = sel.pages.into_iter().next().map(|(_, q)| q).unwrap_or_default();
-        Ok((quads, sel.text.split_whitespace().collect::<Vec<_>>().join(" ")))
+    /// Select text from `start` to `end` on a single page in reading order,
+    /// returning the highlight quads and whitespace-collapsed text.
+    pub fn select(&self, page: usize, start: Point, end: Point) -> Result<(Vec<Quad>, String)> {
+        let selection = self.select_text((page, start), (page, end), crate::text::Snap::Chars)?;
+        let quads = selection.pages.into_iter().next().map(|(_, q)| q).unwrap_or_default();
+        let text = selection.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        Ok((quads, text))
     }
 
     /// Name recorded as the author of new highlights and drawings (`None` = none).
     pub fn set_author(&mut self, author: Option<String>) {
-        self.author = author.filter(|a| !a.trim().is_empty());
+        self.author = author.filter(|name| !name.trim().is_empty());
     }
 
     pub fn add_highlight(&mut self, page: usize, quads: &[Quad], color: [f32; 3]) -> Result<()> {
@@ -145,31 +147,37 @@ impl Doc {
             bail!("nothing selected");
         }
         self.operation("Highlight", |doc| {
-            let mut page = doc.inner.load_pdf_page(page as i32)?;
-            let quads: Vec<mupdf::Quad> = quads.iter().map(|q| mupdf::Quad { ul: pt(q[0]), ur: pt(q[1]), ll: pt(q[2]), lr: pt(q[3]) }).collect();
-            let mut annot = page.add_highlight_annotation(quads)?;
-            annot.set_color(rgb(color))?;
-            if let Some(a) = &doc.author {
-                annot.set_author(a)?;
+            let mut pdf_page = doc.inner.load_pdf_page(page as i32)?;
+            let mupdf_quads: Vec<mupdf::Quad> = quads
+                .iter()
+                .map(|q| mupdf::Quad { ul: to_mupdf_point(q[0]), ur: to_mupdf_point(q[1]), ll: to_mupdf_point(q[2]), lr: to_mupdf_point(q[3]) })
+                .collect();
+            let mut annot = pdf_page.add_highlight_annotation(mupdf_quads)?;
+            annot.set_color(to_annot_color(color))?;
+            if let Some(author) = &doc.author {
+                annot.set_author(author)?;
             }
             annot.update()?;
             Ok(())
         })
     }
 
-    /// One freehand stroke (or several), `width` in points.
+    /// Add one or more freehand ink strokes with `width` in PDF points.
     pub fn add_ink(&mut self, page: usize, strokes: &[Vec<Point>], color: [f32; 3], width: f32) -> Result<()> {
         if strokes.iter().all(Vec::is_empty) {
             bail!("empty drawing");
         }
         self.operation("Draw", |doc| {
-            let mut page = doc.inner.load_pdf_page(page as i32)?;
-            let strokes = strokes.iter().filter(|s| !s.is_empty()).map(|s| s.iter().map(|&p| pt(p)).collect::<Vec<_>>());
-            let mut annot = page.add_ink_annotation(strokes)?;
-            annot.set_color(rgb(color))?;
+            let mut pdf_page = doc.inner.load_pdf_page(page as i32)?;
+            let mupdf_strokes = strokes
+                .iter()
+                .filter(|stroke| !stroke.is_empty())
+                .map(|stroke| stroke.iter().map(|&pt| to_mupdf_point(pt)).collect::<Vec<_>>());
+            let mut annot = pdf_page.add_ink_annotation(mupdf_strokes)?;
+            annot.set_color(to_annot_color(color))?;
             annot.set_border_width(width)?;
-            if let Some(a) = &doc.author {
-                annot.set_author(a)?;
+            if let Some(author) = &doc.author {
+                annot.set_author(author)?;
             }
             annot.update()?;
             Ok(())
@@ -185,7 +193,7 @@ impl Doc {
         })
     }
 
-    /// Group the edits in `f` into one undo step.
+    /// Group the edits inside `f` into a single undoable journal step.
     pub(crate) fn operation(&mut self, label: &str, f: impl FnOnce(&mut Doc) -> Result<()>) -> Result<()> {
         self.inner.begin_operation(label)?;
         match f(self) {
@@ -193,50 +201,50 @@ impl Doc {
                 self.dirty = true;
                 Ok(self.inner.end_operation()?)
             }
-            Err(e) => {
+            Err(err) => {
                 let _ = self.inner.abandon_operation();
-                Err(e)
+                Err(err)
             }
         }
     }
 
     pub fn can_undo(&self) -> bool {
-        // SAFETY: valid document and context on this thread; only queries state.
+        // SAFETY: valid document and context on this thread; only queries journal state.
         unsafe { pdf_can_undo(ffi::context(), ffi::pdf(&self.inner)) != 0 }
     }
 
     pub fn can_redo(&self) -> bool {
-        // SAFETY: as above.
+        // SAFETY: valid document and context on this thread; only queries journal state.
         unsafe { pdf_can_redo(ffi::context(), ffi::pdf(&self.inner)) != 0 }
     }
 
-    /// Undo the last edit. Returns false if there was nothing to undo.
+    /// Undo the last edit. Returns `false` if there was nothing to undo.
     pub fn undo(&mut self) -> bool {
-        // pdf_undo throws (which must not cross into Rust) only when the journal
-        // is off, an operation is open, or there's nothing to undo; the first two
-        // can't happen here, the third is checked.
+        // `pdf_undo` throws only when the journal is off, an operation is open, or
+        // nothing can be undone; the first two cannot happen here, the third is checked.
         if !self.can_undo() {
             return false;
         }
         unsafe { pdf_undo(ffi::context(), ffi::pdf(&self.inner)) };
-        // Undoing a page rotation moves page space: never reuse stale text coordinates.
-        self.stext.borrow_mut().clear();
+        // Undoing a page rotation moves page space: drop cached text coordinates.
+        self.text_page_cache.borrow_mut().clear();
         self.dirty = true;
         true
     }
 
+    /// Redo the last undone edit. Returns `false` if there was nothing to redo.
     pub fn redo(&mut self) -> bool {
         if !self.can_redo() {
             return false;
         }
         unsafe { pdf_redo(ffi::context(), ffi::pdf(&self.inner)) };
-        // As for undo: a rotation changes page space, so structured text is stale.
-        self.stext.borrow_mut().clear();
+        // As with undo, a rotation changes page space so cached text is stale.
+        self.text_page_cache.borrow_mut().clear();
         self.dirty = true;
         true
     }
 
-    /// Unsaved edits since opening or the last save.
+    /// True if there are unsaved edits since opening or the last save.
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -250,46 +258,66 @@ impl Doc {
 
     /// Like [`Doc::save`], returning whether the file was rewritten and its new size.
     pub fn save_report(&mut self) -> Result<SaveReport> {
-        let path = self.path.clone();
-        if path.components().any(|c| Path::new(c.as_os_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))) {
+        self.validate_in_place_save_target()?;
+        let target = resolve_target(&self.path);
+        if self.inner.can_be_saved_incrementally() {
+            self.save_incremental(&target)
+        } else {
+            self.save_full_rewrite(&target)
+        }
+    }
+
+    /// Guard against saving inside macOS `.app` bundles or overwriting external edits.
+    fn validate_in_place_save_target(&self) -> Result<()> {
+        if self.path.components().any(|c| Path::new(c.as_os_str()).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app"))) {
             bail!("this file is inside an application bundle; use Save a copy");
         }
-        let current = crate::fs_util::FileStamp::of(&path);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let current = FileStamp::of(&self.path);
+        let display_name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string());
         if current.is_none() {
-            bail!("{name} was moved or deleted on disk; use Save a copy");
+            bail!("{display_name} was moved or deleted on disk; use Save a copy");
         }
         if self.stamp.is_some() && current != self.stamp {
-            bail!("{name} was modified outside Bookmark since it was opened; use Save a copy");
+            bail!("{display_name} was modified outside Bookmark since it was opened; use Save a copy");
         }
-        let target = crate::fs_util::resolve_target(&path);
-        if self.inner.can_be_saved_incrementally() {
-            let target_str = target.to_str().context("path is not valid UTF-8")?;
-            let mut opts = PdfWriteOptions::default();
-            opts.set_incremental(true);
-            self.inner.save_with_options(target_str, opts).with_context(|| format!("saving {}", path.display()))?;
-            self.stamp = crate::fs_util::FileStamp::of(&path);
-            self.file_size = self.stamp.map_or(self.file_size, |s| s.len);
-            self.dirty = false;
-            return Ok(SaveReport { rewritten: false, file_size: self.file_size });
-        }
-        let tmp = crate::fs_util::TempFile::create_next_to(&target)?;
-        self.write_copy(tmp.path())?;
+        Ok(())
+    }
+
+    /// Fast path: append a PDF incremental update to `target`.
+    fn save_incremental(&mut self, target: &Path) -> Result<SaveReport> {
+        let mut opts = PdfWriteOptions::default();
+        opts.set_incremental(true);
+        self.inner
+            .save_with_options(path_to_str(target)?, opts)
+            .with_context(|| format!("saving {}", self.path.display()))?;
+        self.stamp = FileStamp::of(&self.path);
+        self.file_size = self.stamp.map_or(self.file_size, |s| s.len);
+        self.dirty = false;
+        Ok(SaveReport { rewritten: false, file_size: self.file_size })
+    }
+
+    /// Fallback path when incremental save is impossible (e.g. repaired xref):
+    /// atomically rewrite the PDF and reopen it cleanly.
+    fn save_full_rewrite(&mut self, target: &Path) -> Result<SaveReport> {
+        let path = self.path.clone();
+        let temp_file = TempFile::create_next_to(target)?;
+        self.write_copy(temp_file.path())?;
+
         #[cfg(windows)]
         {
             // Release MuPDF's handle on `path` before replacing it on Windows.
-            let old = std::mem::replace(&mut self.inner, mupdf::pdf::PdfDocument::new());
-            drop(old);
-            if let Err(e) = tmp.persist(&target) {
+            let old_doc = std::mem::replace(&mut self.inner, mupdf::pdf::PdfDocument::new());
+            drop(old_doc);
+            if let Err(err) = temp_file.persist(target) {
                 if let Ok(mut restored) = Doc::open_with_password(&path, self.password.as_deref()) {
                     restored.author = self.author.take();
                     *self = restored;
                 }
-                return Err(e);
+                return Err(err);
             }
         }
         #[cfg(not(windows))]
-        tmp.persist(&target)?;
+        temp_file.persist(target)?;
 
         let author = self.author.clone();
         match Doc::open_with_password(&path, self.password.as_deref()) {
@@ -298,9 +326,9 @@ impl Doc {
                 *self = reopened;
                 Ok(SaveReport { rewritten: true, file_size: self.file_size })
             }
-            Err(e) => {
-                self.stamp = crate::fs_util::FileStamp::of(&path);
-                Err(e)
+            Err(err) => {
+                self.stamp = FileStamp::of(&path);
+                Err(err)
             }
         }
     }
@@ -308,80 +336,67 @@ impl Doc {
     /// Write the document, with edits, to `dst`. The open file is untouched.
     /// Refuses to overwrite the currently open file (use [`Doc::save`] instead).
     pub fn save_copy(&self, dst: &Path) -> Result<()> {
-        if crate::fs_util::same_file(&self.path, dst) {
+        if same_file(&self.path, dst) {
             bail!("cannot save a copy over the currently open file; use Save instead");
         }
-        crate::fs_util::atomic_write(dst, |tmp| self.write_copy(tmp))
+        atomic_write(dst, |tmp| self.write_copy(tmp))
     }
 
     fn write_copy(&self, dst: &Path) -> Result<()> {
         let mut opts = PdfWriteOptions::default();
         opts.set_compress(true).set_garbage_level(1);
         if self.password.is_some() {
-            // A full rewrite would otherwise drop the original encryption.
-            opts.set_encryption(mupdf::pdf::Encryption::Keep);
+            // Preserve the original encryption when doing a full rewrite.
+            opts.set_encryption(Encryption::Keep);
         }
-        let dst_str = dst.to_str().context("path is not valid UTF-8")?;
-        self.inner.save_with_options(dst_str, opts).with_context(|| format!("saving {}", dst.display()))
+        self.inner.save_with_options(path_to_str(dst)?, opts).with_context(|| format!("saving {}", dst.display()))
     }
 }
 
-fn page_annots(page: &PdfPage, index: usize) -> Result<Vec<Annot>> {
-    let mut out = Vec::new();
-    let mut stext: Option<TextPage> = None; // built only if the page has text markup
-    for a in page.annotations() {
-        let Some(kind) = a.r#type().ok().and_then(AnnotKind::of) else { continue };
-        let r = a.rect()?;
-        let text = if kind.is_text_markup() {
-            if stext.is_none() {
-                stext = page.to_text_page(TextPageFlags::empty()).ok();
-            }
-            let quads: Vec<Quad> = a.quad_points().unwrap_or_default().iter().map(quad).collect();
-            stext.as_ref().map(|tp| text_in(tp, &quads)).unwrap_or_default()
-        } else {
-            a.contents().ok().flatten().unwrap_or_default().to_owned()
+fn page_annots(page: &PdfPage, page_index: usize) -> Result<Vec<Annot>> {
+    let mut annots = Vec::new();
+    let mut text_page: Option<TextPage> = None; // built lazily only if the page has text markup
+
+    for annot in page.annotations() {
+        let Some(kind) = annot.r#type().ok().and_then(AnnotKind::from_pdf_type) else {
+            continue;
         };
-        out.push(Annot { id: a.xref()?, page: index, kind, color: color_of(&a), rect: [r.x0, r.y0, r.x1, r.y1], text });
+        let rect = annot.rect()?;
+        let text = if kind.is_text_markup() {
+            if text_page.is_none() {
+                text_page = page.to_text_page(TextPageFlags::empty()).ok();
+            }
+            let quads: Vec<Quad> = annot.quad_points().unwrap_or_default().iter().map(from_mupdf_quad).collect();
+            text_page
+                .as_ref()
+                .map(|tp| crate::text::extract_text_in_quads(tp, &quads, false))
+                .unwrap_or_default()
+        } else {
+            annot.contents().ok().flatten().unwrap_or_default().to_owned()
+        };
+        annots.push(Annot {
+            id: annot.xref()?,
+            page: page_index,
+            kind,
+            color: extract_annot_color(&annot),
+            rect: [rect.x0, rect.y0, rect.x1, rect.y1],
+            text,
+        });
     }
-    Ok(out)
+    Ok(annots)
 }
 
-/// The text whose characters lie inside any of `quads`.
-fn text_in(tp: &TextPage, quads: &[Quad]) -> String {
-    let boxes: Vec<[f32; 4]> = quads.iter().map(bbox).collect();
-    let inside = |(x, y): Point| boxes.iter().any(|b| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
-    let mut out = String::new();
-    for block in tp.blocks().filter(|b| b.r#type() == TextBlockType::Text) {
-        for line in block.lines() {
-            let mut any = false;
-            for ch in line.chars() {
-                let q = quad(&ch.quad());
-                let centre = ((q[0].0 + q[3].0) / 2.0, (q[0].1 + q[3].1) / 2.0);
-                if inside(centre)
-                    && let Some(c) = ch.char()
-                {
-                    out.push(c);
-                    any = true;
-                }
-            }
-            if any && !out.ends_with(' ') {
-                out.push(' ');
-            }
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub(crate) fn bbox(q: &Quad) -> [f32; 4] {
-    let xs = q.map(|p| p.0);
-    let ys = q.map(|p| p.1);
-    let min = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min);
-    let max = |v: [f32; 4]| v.into_iter().fold(f32::MIN, f32::max);
+/// Axis-aligned bounding box `[x0, y0, x1, y1]` of a quad.
+pub fn quad_bounds(q: &Quad) -> [f32; 4] {
+    let xs = q.map(|pt| pt.0);
+    let ys = q.map(|pt| pt.1);
+    let min = |vals: [f32; 4]| vals.into_iter().fold(f32::MAX, f32::min);
+    let max = |vals: [f32; 4]| vals.into_iter().fold(f32::MIN, f32::max);
     [min(xs), min(ys), max(xs), max(ys)]
 }
 
-fn color_of(a: &PdfAnnotation) -> Option<[f32; 3]> {
-    Some(match a.color().ok()?? {
+fn extract_annot_color(annot: &PdfAnnotation) -> Option<[f32; 3]> {
+    Some(match annot.color().ok()?? {
         AnnotationColor::Gray(g) => [g, g, g],
         AnnotationColor::Rgb { red, green, blue } => [red, green, blue],
         AnnotationColor::Cmyk { cyan, magenta, yellow, key } => {
@@ -391,14 +406,14 @@ fn color_of(a: &PdfAnnotation) -> Option<[f32; 3]> {
     })
 }
 
-fn rgb(c: [f32; 3]) -> AnnotationColor {
-    AnnotationColor::Rgb { red: c[0], green: c[1], blue: c[2] }
+fn to_annot_color(rgb: [f32; 3]) -> AnnotationColor {
+    AnnotationColor::Rgb { red: rgb[0], green: rgb[1], blue: rgb[2] }
 }
 
-pub(crate) fn pt((x, y): Point) -> mupdf::Point {
+pub(crate) fn to_mupdf_point((x, y): Point) -> mupdf::Point {
     mupdf::Point { x, y }
 }
 
-pub(crate) fn quad(q: &mupdf::Quad) -> Quad {
+pub(crate) fn from_mupdf_quad(q: &mupdf::Quad) -> Quad {
     [(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.ll.x, q.ll.y), (q.lr.x, q.lr.y)]
 }
