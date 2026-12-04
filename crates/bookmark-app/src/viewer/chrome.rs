@@ -36,7 +36,8 @@ impl Viewer {
         };
 
         ui.horizontal_centered(|ui| {
-            ui.add_space(if cfg!(target_os = "macos") { TRAFFIC_LIGHTS_W } else { 8.0 });
+            let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ui.add_space(titlebar_left_inset(cfg!(target_os = "macos"), is_fullscreen));
             button(ui, Icon::Sidebar, "Toggle sidebar", Cmd::ToggleSidebar);
             ui.add_space(6.0);
 
@@ -298,6 +299,16 @@ impl Viewer {
     }
 }
 
+/// Leading inset before the title bar's first button.
+///
+/// On macOS, windowed frames reserve room for the floating traffic lights; in
+/// fullscreen (and on other platforms) no traffic lights sit inside the title
+/// bar, so the standard `8.0` inset aligns the top-left icon with the sidebar
+/// content below it and mirrors the right edge.
+fn titlebar_left_inset(is_macos: bool, is_fullscreen: bool) -> f32 {
+    if is_macos && !is_fullscreen { TRAFFIC_LIGHTS_W } else { 8.0 }
+}
+
 /// Keyboard shortcuts cheat-sheet modal. Returns `true` while it remains open.
 pub(super) fn help_modal(ctx: &egui::Context) -> bool {
     let width = (ctx.content_rect().width() - 100.0).clamp(640.0, 1120.0);
@@ -314,4 +325,17 @@ pub(super) fn help_modal(ctx: &egui::Context) -> bool {
         },
     );
     !(closed || keys::take(ctx, Cmd::Help))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_inset_collapses_in_macos_fullscreen() {
+        assert_eq!(titlebar_left_inset(true, false), TRAFFIC_LIGHTS_W);
+        assert_eq!(titlebar_left_inset(true, true), 8.0);
+        assert_eq!(titlebar_left_inset(false, false), 8.0);
+        assert_eq!(titlebar_left_inset(false, true), 8.0);
+    }
 }
