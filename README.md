@@ -2,6 +2,14 @@
 
 A small, fast, low-memory PDF reader written in Rust on top of MuPDF.
 
+## Install (macOS, Apple Silicon)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/thekaharis/bookmark/main/install.sh | sh
+```
+
+This downloads the latest release from GitHub, verifies its SHA-256 checksum, and installs `Bookmark.app` into `/Applications` without triggering macOS Gatekeeper quarantine.
+
 ## Build
 
 Needs Rust (stable) and a C toolchain (Xcode Command Line Tools on macOS). MuPDF is
