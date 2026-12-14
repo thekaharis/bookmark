@@ -49,6 +49,19 @@ impl Keys {
 
         ctx.input_mut(|input| {
             let now = input.time;
+            // macOS only turns ⌘C into a copy; inside a text box let ^C copy too, as it does elsewhere.
+            if typing && self.pending.is_none() {
+                for event in &mut input.events {
+                    if let Event::Key { key: Key::C, pressed: true, modifiers, .. } = *event
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.shift
+                        && !modifiers.mac_cmd
+                    {
+                        *event = Event::Copy;
+                    }
+                }
+            }
             let mut consumed = vec![false; input.events.len()];
 
             for (idx, event) in input.events.iter().enumerate() {
@@ -308,6 +321,17 @@ mod tests {
 
     fn ctrl() -> Modifiers {
         Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Default::default() }
+    }
+
+    #[test]
+    fn ctrl_c_copies_inside_text_boxes() {
+        let ctx = Context::default();
+        let mut k = Keys::default();
+        let event = Event::Key { key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers: ctrl() };
+        ctx.begin_pass(RawInput { events: vec![event], ..Default::default() });
+        assert!(k.process(&ctx, true, false).is_empty());
+        assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))));
+        ctx.end_pass().textures_delta.clear();
     }
 
     #[test]
