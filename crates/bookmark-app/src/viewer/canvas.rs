@@ -207,16 +207,13 @@ impl Viewer {
         let page_count = doc.sizes.len();
 
         // Per-tab scroll state: egui persists each tab's offset under its own salt.
-        let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab.id));
-        if let Some(scroll_offset) = tab.pending_scroll.take() {
-            area = area.scroll_offset(scroll_offset);
-        }
+        let pending_scroll = tab.pending_scroll.take();
 
         let shadow = Shadow { offset: [0, 2], blur: 14, spread: 0, color: p.shadow };
         let tex_ref = &*textures;
         let (tab_id, annots, fields, tab_links) = (tab.id, &tab.annots, &tab.fields, &tab.links);
 
-        let out = area.show_viewport(ui, |ui, viewport| {
+        let out = show_page_scroll_area(ui, tab_id, pending_scroll, |ui, viewport| {
             let mut geoms = Vec::new();
             let content = vec2(doc.content_size.x.max(viewport.width()), doc.content_size.y);
             ui.set_min_size(content);
@@ -450,4 +447,101 @@ fn marker_badge(painter: &egui::Painter, rect: Rect, digit: usize, p: &Palette) 
     ];
     painter.add(egui::Shape::convex_polygon(points, p.accent, Stroke::NONE));
     painter.text(pos2(rect.center().x, rect.min.y + 7.5), Align2::CENTER_CENTER, digit.to_string(), theme::medium(10.5), p.accent_text);
+}
+
+/// Show the page canvas `ScrollArea`, guarding explicit scroll offsets against egui's
+/// stale-bounds rubber-band spring.
+///
+/// `egui::ScrollArea::begin` runs kinetic physics against the *previous* frame's
+/// `max_offset`. When zooming in or jumping sets a new `scroll_offset` past the old
+/// `max_offset` (e.g. near the bottom of a document or on a short PDF), the rubber-band
+/// spring mistakes the new offset for overscroll and injects a negative (upward) velocity
+/// that keeps coasting upwards on subsequent frames. Disabling rubber-banding and zeroing
+/// `decay_time` on frames with an explicit offset keeps the scroll anchored and clears any
+/// lingering momentum while leaving normal trackpad scrolling untouched.
+fn show_page_scroll_area<R>(
+    ui: &mut egui::Ui,
+    tab_id: DocId,
+    pending_scroll: Option<Vec2>,
+    add_contents: impl FnOnce(&mut egui::Ui, Rect) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab_id));
+    let saved_kinetic = ui.spacing().scroll.kinetic;
+    if let Some(scroll_offset) = pending_scroll {
+        area = area.scroll_offset(scroll_offset);
+        let kinetic = &mut ui.spacing_mut().scroll.kinetic;
+        kinetic.rubber_band = false;
+        kinetic.decay_time = 0.0;
+    }
+    let out = area.show_viewport(ui, add_contents);
+    if pending_scroll.is_some() {
+        ui.spacing_mut().scroll.kinetic = saved_kinetic;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Zoom;
+    use crate::tabs::{DocState, OpenDoc, Tab};
+    use bookmark_core::{Metadata, PageSize};
+
+    #[test]
+    fn zooming_in_near_bottom_does_not_coast_upwards() {
+        let ctx = egui::Context::default();
+        let area_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 700.0));
+        let mut tab = Tab::new(1, "doc.pdf".into(), Zoom::Scale(1.0));
+        tab.state = DocState::Ready(OpenDoc::new(
+            vec![PageSize { width: 600.0, height: 800.0, ..Default::default() }],
+            Vec::new(),
+            Metadata::default(),
+        ));
+
+        let mut time = 0.0;
+        let mut step = |tab: &mut Tab| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(area_rect),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            let mut vel = Vec2::ZERO;
+            let mut full = ctx.run_ui(input, |ui| {
+                let avail = ui.available_size();
+                tab.layout(avail, 16.0);
+                let content_size = tab.doc().unwrap().content_size;
+                let out = show_page_scroll_area(ui, tab.id, tab.pending_scroll.take(), |ui, viewport| {
+                    ui.set_min_size(vec2(content_size.x.max(viewport.width()), content_size.y));
+                });
+                tab.scroll = out.state.clamped_offset();
+                tab.max_scroll = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
+                vel = out.state.velocity();
+            });
+            full.textures_delta.clear();
+            vel
+        };
+
+        // Establish initial layout and scroll to the bottom of the page.
+        step(&mut tab);
+        tab.pending_scroll = Some(vec2(0.0, tab.max_scroll.y));
+        step(&mut tab);
+        assert!(tab.scroll.y > 100.0, "should be scrolled to bottom: {}", tab.scroll.y);
+
+        // Repeatedly pinch-zoom in (growing content_size and moving scroll past the previous max_scroll).
+        for _ in 0..10 {
+            tab.zoom_by(1.06);
+            let vel = step(&mut tab);
+            assert_eq!(vel, Vec2::ZERO, "zooming in must not inject upward rubber-band velocity");
+        }
+        let settled_y = tab.scroll.y;
+
+        // Subsequent idle frames must stay put instead of coasting upwards.
+        for _ in 0..15 {
+            let vel = step(&mut tab);
+            assert_eq!(vel, Vec2::ZERO);
+        }
+        assert!((tab.scroll.y - settled_y).abs() < 0.5, "scroll drifted from {settled_y} to {}", tab.scroll.y);
+    }
 }

@@ -42,9 +42,10 @@ impl Viewer {
         // Pinch / ⌘-scroll zoom.
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > 1e-4 && !dialog_open {
-            let canvas_height = self.canvas_height;
+            // Suppress any concurrent scroll delta on the same frame as a pinch zoom.
+            ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
             if let Some(tab) = self.tab_mut() {
-                tab.zoom_by(zoom_delta, canvas_height);
+                tab.zoom_by(zoom_delta);
             }
         }
     }
@@ -337,9 +338,9 @@ fn tab_command(tab: &mut Tab, cmd: Cmd, scroll_step: f32, view_height: f32) -> O
             tab.markers[digit as usize] = Some((page, offset));
             return Some(format!("Marker {digit} set on p. {}", page + 1));
         }
-        Cmd::ZoomIn => tab.zoom_by(1.25, view_height),
-        Cmd::ZoomOut => tab.zoom_by(1.0 / 1.25, view_height),
-        Cmd::ActualSize => tab.set_zoom(1.0, view_height),
+        Cmd::ZoomIn => tab.zoom_by(1.25),
+        Cmd::ZoomOut => tab.zoom_by(1.0 / 1.25),
+        Cmd::ActualSize => tab.set_zoom(1.0),
         Cmd::FitWidth => tab.toggle_fit(Fit::Width),
         Cmd::FitPage => tab.toggle_fit(Fit::Page),
         _ => {}

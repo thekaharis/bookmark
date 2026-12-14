@@ -43,25 +43,18 @@ impl Keys {
         let mut commands = Vec::new();
         if blocked {
             self.pending = None;
+            if ctx.text_edit_focused() {
+                translate_ctrl_clipboard(ctx);
+            }
             return commands;
+        }
+        if typing && self.pending.is_none() {
+            translate_ctrl_clipboard(ctx);
         }
         let map = self.test_map.clone().unwrap_or_else(keymap);
 
         ctx.input_mut(|input| {
             let now = input.time;
-            // macOS only turns ⌘C into a copy; inside a text box let ^C copy too, as it does elsewhere.
-            if typing && self.pending.is_none() {
-                for event in &mut input.events {
-                    if let Event::Key { key: Key::C, pressed: true, modifiers, .. } = *event
-                        && modifiers.ctrl
-                        && !modifiers.alt
-                        && !modifiers.shift
-                        && !modifiers.mac_cmd
-                    {
-                        *event = Event::Copy;
-                    }
-                }
-            }
             let mut consumed = vec![false; input.events.len()];
 
             for (idx, event) in input.events.iter().enumerate() {
@@ -225,6 +218,41 @@ impl Keys {
     }
 }
 
+/// macOS only turns ⌘C/⌘X/⌘V into clipboard events; inside a text box let ^C/^X/^V
+/// work as copy/cut/paste too, matching other platforms.
+fn translate_ctrl_clipboard(ctx: &egui::Context) {
+    let mut request_paste = false;
+    ctx.input_mut(|input| {
+        input.events.retain_mut(|event| {
+            let Event::Key { key, pressed: true, modifiers, .. } = *event else {
+                return true;
+            };
+            if !modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.mac_cmd {
+                return true;
+            }
+            match key {
+                Key::C => {
+                    *event = Event::Copy;
+                    true
+                }
+                Key::X => {
+                    *event = Event::Cut;
+                    true
+                }
+                Key::V => {
+                    request_paste = true;
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
+    if request_paste {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        ctx.request_repaint();
+    }
+}
+
 fn apply_marker_digit(cmd: Cmd, digit: u8) -> Cmd {
     match cmd {
         Cmd::GotoMarker(_) => Cmd::GotoMarker(digit),
@@ -324,14 +352,24 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_copies_inside_text_boxes() {
+    fn ctrl_clipboard_keys_work_inside_text_boxes() {
         let ctx = Context::default();
         let mut k = Keys::default();
-        let event = Event::Key { key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers: ctrl() };
-        ctx.begin_pass(RawInput { events: vec![event], ..Default::default() });
+        let key_ev = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl() };
+
+        ctx.begin_pass(RawInput { events: vec![key_ev(Key::C), key_ev(Key::X), key_ev(Key::V)], ..Default::default() });
         assert!(k.process(&ctx, true, false).is_empty());
         assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))));
-        ctx.end_pass().textures_delta.clear();
+        assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Cut))));
+        assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::V, .. }))));
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        let pasted = out
+            .viewport_output
+            .values()
+            .flat_map(|v| &v.commands)
+            .any(|c| matches!(c, egui::ViewportCommand::RequestPaste));
+        assert!(pasted, "Ctrl+V should send ViewportCommand::RequestPaste");
     }
 
     #[test]

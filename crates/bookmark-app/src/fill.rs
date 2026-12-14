@@ -761,4 +761,46 @@ mod tests {
         assert!(!fill.active());
         assert!(!fill.has_uncommitted(7));
     }
+
+    #[test]
+    fn copy_cut_and_paste_in_a_text_field() {
+        use eframe::egui::{Context, Event, OutputCommand, RawInput};
+        let mut f = field(1, FieldKind::Text { multiline: false, password: false }, "Ada Lovelace", None);
+        f.rect = [100.0, 100.0, 300.0, 120.0];
+        let fields = vec![f];
+        let page = PageGeom {
+            page: 0,
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(612.0, 800.0)),
+            origin: (0.0, 0.0),
+            zoom: 1.0,
+            base_size: (612.0, 800.0),
+            view_rotation: 0,
+        };
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let (ctx, mut fill) = (Context::default(), Fill::default());
+        let frame = |fill: &mut Fill, events: Vec<Event>| {
+            let input = RawInput { events, screen_rect: Some(area), ..Default::default() };
+            let mut full = ctx.run_ui(input, |ui| {
+                fill.canvas(ui, area, std::slice::from_ref(&page), 7, &fields, &crate::theme::LIGHT);
+            });
+            full.textures_delta.clear();
+            full.platform_output.commands
+        };
+
+        // Focus field via Tab, let TextEdit take focus, select all, and copy.
+        frame(&mut fill, vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        frame(&mut fill, vec![]);
+        frame(&mut fill, vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        let cmds = frame(&mut fill, vec![Event::Copy]);
+        assert!(cmds.iter().any(|c| matches!(c, OutputCommand::CopyText(t) if t == "Ada Lovelace")), "{cmds:?}");
+
+        // Cut removes the selected text and copies it; paste replaces it.
+        let cmds = frame(&mut fill, vec![Event::Cut]);
+        assert!(cmds.iter().any(|c| matches!(c, OutputCommand::CopyText(t) if t == "Ada Lovelace")), "{cmds:?}");
+        assert_eq!(fill.editing.as_ref().unwrap().text, "");
+
+        frame(&mut fill, vec![Event::Paste("Grace Hopper".into())]);
+        assert_eq!(fill.editing.as_ref().unwrap().text, "Grace Hopper");
+        assert!(fill.has_uncommitted(7));
+    }
 }

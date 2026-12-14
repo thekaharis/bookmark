@@ -344,29 +344,44 @@ impl Tab {
             Fit::Page => Some(fit_w.min((viewport.y - FIT_PAGE_MARGIN) / doc.max_height)),
         };
 
-        let mut fit_zoom_changed = false;
         if let Some(target_zoom) = fit_zoom.map(|z| z.clamp(MIN_ZOOM, MAX_FIT_ZOOM))
             && (target_zoom - self.zoom).abs() > 1e-3
         {
-            self.pending_scroll.get_or_insert(vec2(0.0, self.scroll.y * target_zoom / self.zoom));
             self.zoom = target_zoom;
-            fit_zoom_changed = true;
         }
 
         if doc.layout_zoom != self.zoom || doc.layout_gap != gap {
-            // Re-anchor to the same spot when page gap or page rotation invalidates layout
-            // without a zoom change. (`layout_zoom == 0.0` signals a rotation changed page sizes.)
-            let anchor = if self.pending_jump.is_none()
-                && !fit_zoom_changed
-                && (doc.layout_zoom == self.zoom || doc.layout_zoom == 0.0)
-            {
-                let prev_zoom = if doc.layout_zoom == 0.0 { self.zoom } else { doc.layout_zoom };
-                position_at(doc, self.scroll.y, prev_zoom)
+            let prev_zoom = doc.layout_zoom;
+            let zoom_changed = prev_zoom > 0.0 && prev_zoom != self.zoom;
+            // Keep the exact document point at viewport center fixed across zoom changes
+            // (page gaps don't scale with zoom, so multiplying scroll.y by zoom ratio drifts).
+            let zoom_anchor = if self.pending_jump.is_none() && zoom_changed && !doc.page_tops.is_empty() {
+                let center_y = self.scroll.y + viewport.y / 2.0;
+                let page = doc.page_at(center_y);
+                let offset_pt = (center_y - doc.page_tops[page]) / prev_zoom;
+                let old_content_w = doc.content_size.x.max(viewport.x);
+                let dx_from_center = (self.scroll.x + viewport.x / 2.0) - old_content_w / 2.0;
+                Some((page, offset_pt, dx_from_center, self.zoom / prev_zoom))
             } else {
                 None
             };
+            // Re-anchor to the same top spot when page gap or page rotation invalidates layout
+            // without a zoom change. (`layout_zoom == 0.0` signals a rotation changed page sizes.)
+            let layout_anchor = if self.pending_jump.is_none() && !zoom_changed && !doc.page_tops.is_empty() {
+                let anchor_zoom = if prev_zoom == 0.0 { self.zoom } else { prev_zoom };
+                position_at(doc, self.scroll.y, anchor_zoom)
+            } else {
+                None
+            };
+
             doc.relayout(self.zoom, gap);
-            if let Some((page, offset_pt)) = anchor {
+
+            if let Some((page, offset_pt, dx_from_center, ratio)) = zoom_anchor {
+                let new_y = (doc.page_tops[page] + offset_pt * self.zoom - viewport.y / 2.0).max(0.0);
+                let new_content_w = doc.content_size.x.max(viewport.x);
+                let new_x = (new_content_w / 2.0 + dx_from_center * ratio - viewport.x / 2.0).max(0.0);
+                self.pending_scroll = Some(vec2(new_x, new_y));
+            } else if let Some((page, offset_pt)) = layout_anchor {
                 self.pending_jump = Some((page, Some(offset_pt)));
             }
         }
@@ -382,20 +397,16 @@ impl Tab {
         }
     }
 
-    pub fn zoom_by(&mut self, factor: f32, viewport_h: f32) {
-        self.set_zoom(self.zoom * factor, viewport_h);
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.set_zoom(self.zoom * factor);
     }
 
-    pub fn set_zoom(&mut self, new_zoom: f32, viewport_h: f32) {
+    pub fn set_zoom(&mut self, new_zoom: f32) {
         self.fit = Fit::None;
         let clamped = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         if (clamped - self.zoom).abs() < f32::EPSILON {
             return;
         }
-        // Keep the document point at the vertical center of the viewport fixed.
-        let ratio = clamped / self.zoom;
-        let center_y = self.scroll.y + viewport_h / 2.0;
-        self.pending_scroll = Some(vec2(self.scroll.x * ratio, (center_y * ratio - viewport_h / 2.0).max(0.0)));
         self.zoom = clamped;
     }
 
@@ -767,5 +778,26 @@ mod tests {
         tab.scroll = vec2(150.0, 980.0);
         tab.scroll_by(96.0, 48.0);
         assert_eq!(tab.pending_scroll, Some(vec2(200.0, 1000.0)));
+    }
+
+    #[test]
+    fn zooming_keeps_viewport_center_fixed_across_many_pages() {
+        let mut tab = tab_at(12);
+        tab.fit = Fit::None;
+        let viewport = vec2(800.0, 600.0);
+        tab.layout(viewport, 16.0);
+        // Place viewport center 200 pt into page 12.
+        let doc = tab.doc().unwrap();
+        tab.scroll = vec2(0.0, doc.page_tops[12] + 200.0 - viewport.y / 2.0);
+
+        tab.zoom_by(2.0);
+        tab.layout(viewport, 16.0);
+        let new_scroll = tab.pending_scroll.take().expect("zoom re-anchors scroll");
+        let doc = tab.doc().unwrap();
+        let center_y = new_scroll.y + viewport.y / 2.0;
+        let expected_y = doc.page_tops[12] + 200.0 * 2.0;
+        assert!((center_y - expected_y).abs() < 0.01, "vertical center drifted: {center_y} vs {expected_y}");
+        let expected_x = (doc.content_size.x - viewport.x) / 2.0;
+        assert!((new_scroll.x - expected_x).abs() < 0.01, "horizontal center drifted: {} vs {expected_x}", new_scroll.x);
     }
 }
