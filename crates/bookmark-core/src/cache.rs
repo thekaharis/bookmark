@@ -2,7 +2,8 @@
 //!
 //! MuPDF caches decoded images, fonts and parsed objects in a store that
 //! defaults to 256 MB. That is the single biggest memory consumer for large
-//! documents, so Bookmark gives each worker thread its own, much smaller store.
+//! documents, so Bookmark caps it: the viewer shares one small store between
+//! its render worker and raster threads, and the CLI gives its thread a private one.
 
 use mupdf_sys::{fz_drop_store_context, fz_new_store_context};
 
@@ -27,4 +28,23 @@ pub fn set_thread_cache_limit(bytes: usize) {
         fz_drop_store_context(ctx);
         fz_new_store_context(ctx, bytes);
     }
+}
+
+/// Cap the MuPDF store shared by every thread that starts using MuPDF from now on.
+///
+/// Call it once at startup, before other threads touch MuPDF: it replaces the
+/// master context's store, which later per-thread contexts share. Threads that
+/// render the same documents in parallel must share one store, so a resource
+/// cached by one is never dropped through another's. Returns `false` (leaving
+/// MuPDF's default store) if the context layout isn't recognized.
+pub fn set_shared_cache_limit(bytes: usize) -> bool {
+    let Some(master) = ffi::master_context() else { return false };
+    // SAFETY: `master` is the live master context (validated by `master_context`).
+    // Contexts already cloned keep their reference to the old store; new clones
+    // pick up the new one.
+    unsafe {
+        fz_drop_store_context(master);
+        fz_new_store_context(master, bytes);
+    }
+    true
 }

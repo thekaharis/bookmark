@@ -10,6 +10,7 @@ mod icons;
 mod keys;
 mod links;
 mod markup;
+mod mem;
 mod open_docs;
 mod prefs;
 mod print;
@@ -25,7 +26,13 @@ mod worker;
 
 use eframe::egui;
 
+#[global_allocator]
+static ALLOC: bookmark_core::bigalloc::PoolAllocator = bookmark_core::bigalloc::PoolAllocator;
+
 fn main() -> eframe::Result {
+    bookmark_core::bigalloc::install_for_mupdf();
+    // One capped MuPDF store for the render worker and its raster threads, which share pages' resources.
+    bookmark_core::set_shared_cache_limit(bookmark_core::DEFAULT_CACHE_BYTES);
     // Every command-line argument opens as a tab.
     let initial: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
 
@@ -40,6 +47,8 @@ fn main() -> eframe::Result {
         .with_min_inner_size([560.0, 400.0])
         .with_drag_and_drop(true);
     // Shown in the Dock when run outside the .app bundle (the bundle uses Bookmark.icns).
+    // Kept inside the bundle too: without it AppKit loads the full .icns
+    // representation instead (measured ~8 MB vs ~2 MB for this PNG).
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/brand/icon-256.png")) {
         viewport = viewport.with_icon(icon);
     }
@@ -50,10 +59,24 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
-        // No multisampling or depth buffer: we only draw flat textured quads.
+        renderer: eframe::Renderer::Wgpu,
+        // No multisampling, depth or stencil buffers: we only draw flat textured quads.
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
+        // Low-latency surface (AutoVsync, one queued frame) so steady state holds
+        // exactly two drawables; LowPower keeps dual-GPU Macs off the discrete GPU.
+        wgpu_options: {
+            let mut wgpu_options = eframe::WgpuConfiguration::default()
+                .with_surface_config(eframe::SurfaceConfig {
+                    present_mode: eframe::wgpu::PresentMode::AutoVsync,
+                    desired_maximum_frame_latency: Some(1),
+                });
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+                setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            }
+            wgpu_options
+        },
         ..Default::default()
     };
 

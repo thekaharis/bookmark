@@ -11,13 +11,14 @@ path = "src/main.rs"
 [dependencies]
 bookmark-core.workspace = true
 anyhow.workspace = true
-# glow (OpenGL) instead of wgpu: much smaller binary and lower baseline memory.
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard"] }
+# wgpu (Metal on macOS) instead of glow (OpenGL): no AppKit backing-store copies, ~48 MB less.
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features", "default_fonts", "accesskit", "clipboard"] }
 rfd = { version = "0.18", default-features = false }
 # Config files (settings, themes, shortcuts) are TOML; toml_edit keeps users'
 # comments and layout when the Preferences window writes them back.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display", "serde"] }
 # Finding installed fonts by family name, for the font setting.
 fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
@@ -28,6 +29,16 @@ winit = { version = "0.30", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSURL", "NSString"] }
+# Only the Metal backend. egui-wgpu's `macos-window-resize-jitter-fix` is left off on
+# purpose: it switches to 3 drawables on any resize (including the one at launch) and
+# CAMetalLayer never gives the third 16 MB drawable back. Live resize behaves as it did on glow.
+wgpu = { version = "30.0", default-features = false, features = ["wgsl", "metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["wgsl", "dx12"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["wgsl", "vulkan", "gles"] }
 
 [dev-dependencies]
 # Tests build encrypted PDFs with the same engine the core uses.

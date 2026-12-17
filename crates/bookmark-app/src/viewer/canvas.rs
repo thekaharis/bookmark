@@ -21,12 +21,63 @@ use crate::worker::{DocId, Job};
 
 use super::Viewer;
 
-/// Number of pages rendered ahead and behind the viewport so scrolling stays smooth.
-const PREFETCH_PAGES: usize = 1;
 /// Skip prefetching/retaining off-screen pages when one texture exceeds this size (deep zoom).
 const PREFETCH_MAX_BYTES: usize = 24 << 20;
 /// Maximum rendered texture edge in pixels (beyond this, deep zoom would require tiling).
 const MAX_TEX_SIDE: f32 = 8192.0;
+/// Resolution multiplier for the page just behind the reading direction.
+const BEHIND_SCALE: f32 = 0.5;
+/// Documents whose pages take longer than this to render (scans, comics) prefetch
+/// two pages ahead, and keep the page behind as it is instead of re-rendering it smaller.
+const SLOW_RENDER_MS: f32 = 60.0;
+/// Most pages a slow document prefetches ahead while scrolling fast.
+const MAX_AHEAD: usize = 5;
+
+/// Which resolution a wanted page should be rendered at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScaleKind {
+    /// Full device resolution: visible pages and the neighbour ahead.
+    Full,
+    /// Half resolution: the neighbour behind the reading direction.
+    Behind,
+}
+
+/// Choose the pages that want textures this frame, in render-priority order.
+///
+/// Visible pages come first (nearest `center_page` first), followed by `ahead`
+/// pages in `direction` (+1 forward/down, -1 up) at full resolution, then the
+/// neighbour behind at half resolution. When `prefetch_allowed` is false (deep
+/// zoom), only visible pages are wanted.
+fn wanted_pages(
+    first_page: usize,
+    last_page: usize,
+    center_page: usize,
+    page_count: usize,
+    direction: i8,
+    prefetch_allowed: bool,
+    ahead: usize,
+) -> Vec<(usize, ScaleKind)> {
+    if page_count == 0 {
+        return Vec::new();
+    }
+    let first_page = first_page.min(page_count - 1);
+    let last_page = last_page.min(page_count - 1);
+
+    let mut wanted: Vec<(usize, ScaleKind)> = (first_page..=last_page).map(|pg| (pg, ScaleKind::Full)).collect();
+    wanted.sort_by_key(|&(pg, _)| pg.abs_diff(center_page));
+
+    if prefetch_allowed {
+        let after = |n: usize| last_page.checked_add(n).filter(|&pg| pg < page_count);
+        let before = |n: usize| first_page.checked_sub(n);
+        let (ahead_page, behind): (&dyn Fn(usize) -> Option<usize>, _) =
+            if direction >= 0 { (&after, before(1)) } else { (&before, after(1)) };
+        wanted.extend((1..=ahead).filter_map(ahead_page).map(|pg| (pg, ScaleKind::Full)));
+        if let Some(pg) = behind {
+            wanted.push((pg, ScaleKind::Behind));
+        }
+    }
+    wanted
+}
 
 impl Viewer {
     pub(super) fn canvas_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -184,7 +235,22 @@ impl Viewer {
         let view = &self.cfg.settings.view;
         let (page_gap, recolor_mode) = (view.page_gap, view.recolor);
 
-        let Viewer { tabs, textures, textures_for, worker, idle, markup, fill, search, .. } = self;
+        let Viewer {
+            tabs,
+            textures,
+            textures_for,
+            scroll_direction,
+            last_scroll_y,
+            wanted_jobs,
+            render_ms,
+            scroll_speed,
+            worker,
+            idle,
+            markup,
+            fill,
+            search,
+            ..
+        } = self;
         let tab = &mut tabs[index];
 
         // Recoloured pages arrive from the worker already tinted; others use the theme's paper tint.
@@ -197,9 +263,13 @@ impl Viewer {
         let paper_tint = if recolor.is_some() { Color32::WHITE } else { p.page_tint };
 
         if *textures_for != Some(tab.id) {
-            // Free the previous tab's textures on tab switch.
+            // Free the previous tab's textures on tab switch and start reading forward.
             textures.clear();
             *textures_for = Some(tab.id);
+            *scroll_direction = 1;
+            *last_scroll_y = None;
+            *render_ms = 0.0;
+            *scroll_speed = 0.0;
         }
         tab.layout(avail, page_gap);
         let (zoom, markers) = (tab.zoom, tab.markers);
@@ -213,7 +283,9 @@ impl Viewer {
         let tex_ref = &*textures;
         let (tab_id, annots, fields, tab_links) = (tab.id, &tab.annots, &tab.fields, &tab.links);
 
-        let out = show_page_scroll_area(ui, tab_id, pending_scroll, |ui, viewport| {
+        // Scroll sideways only when some page is wider than the canvas (zoomed past fit width).
+        let scroll_x = doc.content_size.x > avail.x + 0.5;
+        let out = show_page_scroll_area(ui, tab_id, pending_scroll, scroll_x, |ui, viewport| {
             let mut geoms = Vec::new();
             let content = vec2(doc.content_size.x.max(viewport.width()), doc.content_size.y);
             ui.set_min_size(content);
@@ -224,7 +296,8 @@ impl Viewer {
             let last_page = doc.page_at(viewport.max.y);
             for page_idx in first_page..=last_page {
                 let page_size = doc.sizes[page_idx];
-                let display_size = vec2(page_size.width * zoom, page_size.height * zoom);
+                let page_zoom = doc.page_zoom(page_idx, zoom);
+                let display_size = vec2(page_size.width * page_zoom, page_size.height * page_zoom);
                 let rect = Rect::from_min_size(
                     origin + vec2((content.x - display_size.x) / 2.0, doc.page_tops[page_idx]),
                     display_size,
@@ -244,7 +317,7 @@ impl Viewer {
                     if let Some((marked_page, offset)) = marker
                         && *marked_page == page_idx
                     {
-                        let y = rect.min.y + offset * zoom;
+                        let y = rect.min.y + offset * page_zoom;
                         let badge = Rect::from_min_size(pos2(rect.min.x - 24.0, y), vec2(16.0, 20.0));
                         marker_badge(painter, badge, digit, p);
                     }
@@ -255,7 +328,7 @@ impl Viewer {
                     page: page_idx,
                     rect,
                     origin: (base.x0, base.y0),
-                    zoom,
+                    zoom: page_zoom,
                     base_size: (base.width, base.height),
                     view_rotation: doc.view_rotation(page_idx),
                 });
@@ -284,7 +357,9 @@ impl Viewer {
                 Request::Select(sel) => worker.select(sel),
                 Request::Edit(doc_id, edit) => worker.edit(doc_id, edit),
                 // Land about a third of the way down the viewport, measured from the page box.
-                Request::Reveal { page, top } => reveal = Some((page, (top - doc.sizes[page].y0 - avail.y * 0.35 / zoom).max(0.0))),
+                Request::Reveal { page, top } => {
+                    reveal = Some((page, (top - doc.sizes[page].y0 - avail.y * 0.35 / doc.page_zoom(page, zoom)).max(0.0)))
+                }
                 Request::Scroll(dy) => scroll_delta += dy,
                 Request::Link(click) => link_click = Some(click),
             }
@@ -293,10 +368,26 @@ impl Viewer {
         tab.max_scroll = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
         tab.current_page = doc.page_at(viewport.min.y + viewport.height() * 0.3);
 
+        // Track reading direction from the vertical scroll delta, ignoring tiny jitter.
+        // Zooming rescales the offset without the reader moving, so it never flips direction.
+        if let Some((prev_y, prev_zoom)) = *last_scroll_y
+            && prev_zoom == zoom
+        {
+            let dy = tab.scroll.y - prev_y;
+            if dy.abs() >= 0.5 {
+                *scroll_direction = if dy > 0.0 { 1 } else { -1 };
+            }
+            // Smoothed speed (decays while still), for how far ahead slow documents render.
+            let dt = ui.input(|i| i.unstable_dt).clamp(1e-3, 0.25);
+            *scroll_speed = 0.8 * *scroll_speed + 0.2 * dy.abs() / dt;
+        }
+        *last_scroll_y = Some((tab.scroll.y, zoom));
+
         // Device pixels per point for a page, capped so textures stay within MAX_TEX_SIDE.
         let scale_of = |page: usize| {
             let size = doc.sizes[page];
-            let scale = zoom * ppp * (MAX_TEX_SIDE / (size.width.max(size.height) * zoom * ppp)).min(1.0);
+            let page_zoom = doc.page_zoom(page, zoom);
+            let scale = page_zoom * ppp * (MAX_TEX_SIDE / (size.width.max(size.height) * page_zoom * ppp)).min(1.0);
             (scale * 100.0).round() / 100.0 // quantized to prevent tiny zoom jitter from re-rendering
         };
         let bytes_of = |page: usize| {
@@ -304,35 +395,49 @@ impl Viewer {
             (doc.sizes[page].width * scale) as usize * (doc.sizes[page].height * scale) as usize * 4
         };
         // Only prefetch off-screen pages while their textures are reasonably cheap.
-        let prefetch_margin = if bytes_of(first_page) <= PREFETCH_MAX_BYTES { PREFETCH_PAGES } else { 0 };
+        let prefetch_allowed = bytes_of(first_page) <= PREFETCH_MAX_BYTES;
+        let desired_scale = |page: usize, kind: ScaleKind| {
+            let scale = scale_of(page);
+            match kind {
+                ScaleKind::Full => scale,
+                ScaleKind::Behind => (scale * BEHIND_SCALE * 100.0).round() / 100.0,
+            }
+        };
 
-        // Prioritize visible pages nearest the viewport center, then prefetch neighbors.
+        // Visible pages nearest the viewport center, then ahead at full scale, then behind at half.
         let center_page = doc.page_at(viewport.center().y);
-        let mut render_order: Vec<usize> = (first_page..=last_page).collect();
-        render_order.sort_by_key(|&pg| pg.abs_diff(center_page));
-        // Before page 0, `wrapping_sub` produces a huge index that the bounds filter discards.
-        render_order.extend(
-            (1..=prefetch_margin)
-                .flat_map(|dist| [last_page + dist, first_page.wrapping_sub(dist)])
-                .filter(|&pg| pg < doc.sizes.len()),
-        );
+        let slow = *render_ms > SLOW_RENDER_MS;
+        // Slow documents stay two pages ahead at rest, and further while scrolling fast,
+        // so a page has been rendering for at least ~1.5 render times before it comes into view.
+        let ahead = if slow {
+            let page_height = (doc.content_size.y / page_count.max(1) as f32).max(1.0);
+            let pages_per_render = *scroll_speed / page_height * (*render_ms / 1000.0);
+            (2 + (1.5 * pages_per_render).ceil() as usize).min(MAX_AHEAD)
+        } else {
+            1
+        };
+        let wanted =
+            wanted_pages(first_page, last_page, center_page, doc.sizes.len(), *scroll_direction, prefetch_allowed, ahead);
 
-        let jobs: Vec<Job> = render_order
-            .into_iter()
-            .filter(|pg| !tab.failed_pages.contains(pg))
-            .map(|pg| Job { doc: tab.id, page: pg, scale: scale_of(pg), recolor, rotation: doc.view_rotation(pg) })
-            .filter(|job| {
-                textures
-                    .get(&job.page)
-                    .is_none_or(|t| (t.scale - job.scale).abs() >= 0.01 || t.recolor != job.recolor || t.rotation != job.rotation)
+        let jobs: Vec<Job> = wanted
+            .iter()
+            .filter(|&&(pg, _)| !tab.failed_pages.contains(&pg))
+            .filter_map(|&(pg, kind)| {
+                let job = Job { doc: tab.id, page: pg, scale: desired_scale(pg, kind), recolor, rotation: doc.view_rotation(pg) };
+                let Some(t) = textures.get(&pg) else { return Some(job) };
+                let same_look = t.recolor == job.recolor && t.rotation == job.rotation;
+                // On slow documents, re-rendering a page just to shrink it costs a full decode
+                // that would hold up the pages coming into view; keep what is there.
+                let keep = same_look && ((t.scale - job.scale).abs() < 0.01 || (slow && kind == ScaleKind::Behind));
+                (!keep).then_some(job)
             })
             .collect();
         *idle = jobs.is_empty();
+        wanted_jobs.clone_from(&jobs);
         worker.want(jobs);
 
-        // Evict textures far from the viewport (one page of slack prevents scroll thrashing).
-        let keep_range = first_page.saturating_sub(prefetch_margin + 1)..=last_page + prefetch_margin + 1;
-        textures.retain(|pg, _| keep_range.contains(pg));
+        // Keep only textures the policy still wants (visible + ahead + behind; no slack).
+        textures.retain(|pg, _| wanted.iter().any(|&(wanted_pg, _)| wanted_pg == *pg));
 
         if let Some((page, top)) = reveal {
             tab.jump_to(page, Some(top));
@@ -463,9 +568,10 @@ fn show_page_scroll_area<R>(
     ui: &mut egui::Ui,
     tab_id: DocId,
     pending_scroll: Option<Vec2>,
+    scroll_x: bool,
     add_contents: impl FnOnce(&mut egui::Ui, Rect) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    let mut area = egui::ScrollArea::both().auto_shrink(false).id_salt(("pages", tab_id));
+    let mut area = egui::ScrollArea::new([scroll_x, true]).auto_shrink(false).id_salt(("pages", tab_id));
     let saved_kinetic = ui.spacing().scroll.kinetic;
     if let Some(scroll_offset) = pending_scroll {
         area = area.scroll_offset(scroll_offset);
@@ -486,6 +592,112 @@ mod tests {
     use crate::config::Zoom;
     use crate::tabs::{DocState, OpenDoc, Tab};
     use bookmark_core::{Metadata, PageSize};
+
+    #[test]
+    fn wanted_pages_prioritizes_visible_ahead_then_behind() {
+        // Scrolling forward through the middle of the document: three visible pages,
+        // centre page first, then the next page ahead at full scale, then the page behind at half.
+        let wanted = wanted_pages(10, 12, 11, 100, 1, true, 1);
+        assert_eq!(
+            wanted,
+            vec![
+                (11, ScaleKind::Full),
+                (10, ScaleKind::Full),
+                (12, ScaleKind::Full),
+                (13, ScaleKind::Full),
+                (9, ScaleKind::Behind),
+            ]
+        );
+    }
+
+    #[test]
+    fn wanted_pages_edges_skip_missing_neighbours() {
+        // At the first page there is no behind page when reading forward.
+        let wanted = wanted_pages(0, 1, 0, 10, 1, true, 1);
+        assert_eq!(
+            wanted,
+            vec![(0, ScaleKind::Full), (1, ScaleKind::Full), (2, ScaleKind::Full)]
+        );
+
+        // At the last page there is no ahead page.
+        let wanted = wanted_pages(8, 9, 9, 10, 1, true, 1);
+        assert_eq!(
+            wanted,
+            vec![
+                (9, ScaleKind::Full),
+                (8, ScaleKind::Full),
+                (7, ScaleKind::Behind),
+            ]
+        );
+
+        // Single-page document: nothing to prefetch either way.
+        assert_eq!(wanted_pages(0, 0, 0, 1, 1, true, 1), vec![(0, ScaleKind::Full)]);
+    }
+
+    #[test]
+    fn wanted_pages_swaps_ahead_and_behind_when_reading_up() {
+        let wanted = wanted_pages(10, 12, 10, 100, -1, true, 1);
+        assert_eq!(
+            wanted,
+            vec![
+                (10, ScaleKind::Full),
+                (11, ScaleKind::Full),
+                (12, ScaleKind::Full),
+                (9, ScaleKind::Full),
+                (13, ScaleKind::Behind),
+            ]
+        );
+
+        // First page while reading up: nothing ahead.
+        let wanted = wanted_pages(0, 1, 1, 10, -1, true, 1);
+        assert_eq!(
+            wanted,
+            vec![
+                (1, ScaleKind::Full),
+                (0, ScaleKind::Full),
+                (2, ScaleKind::Behind),
+            ]
+        );
+
+        // Last page while reading up: nothing behind.
+        let wanted = wanted_pages(8, 9, 8, 10, -1, true, 1);
+        assert_eq!(
+            wanted,
+            vec![
+                (8, ScaleKind::Full),
+                (9, ScaleKind::Full),
+                (7, ScaleKind::Full),
+            ]
+        );
+    }
+
+    #[test]
+    fn slow_documents_prefetch_two_pages_ahead() {
+        assert_eq!(
+            wanted_pages(10, 11, 10, 100, 1, true, 2),
+            vec![(10, ScaleKind::Full), (11, ScaleKind::Full), (12, ScaleKind::Full), (13, ScaleKind::Full), (9, ScaleKind::Behind)]
+        );
+        // Near the end only the pages that exist; reading up, ahead is above.
+        assert_eq!(wanted_pages(98, 99, 99, 100, 1, true, 2), vec![(99, ScaleKind::Full), (98, ScaleKind::Full), (97, ScaleKind::Behind)]);
+        assert_eq!(
+            wanted_pages(10, 10, 10, 100, -1, true, 2),
+            vec![(10, ScaleKind::Full), (9, ScaleKind::Full), (8, ScaleKind::Full), (11, ScaleKind::Behind)]
+        );
+    }
+
+    #[test]
+    fn wanted_pages_without_prefetch_only_keeps_visible() {
+        let wanted = wanted_pages(10, 12, 11, 100, 1, false, 1);
+        assert_eq!(
+            wanted,
+            vec![
+                (11, ScaleKind::Full),
+                (10, ScaleKind::Full),
+                (12, ScaleKind::Full),
+            ]
+        );
+        assert!(wanted_pages(0, 0, 0, 0, 1, true, 1).is_empty());
+    }
 
     #[test]
     fn zooming_in_near_bottom_does_not_coast_upwards() {
@@ -512,7 +724,7 @@ mod tests {
                 let avail = ui.available_size();
                 tab.layout(avail, 16.0);
                 let content_size = tab.doc().unwrap().content_size;
-                let out = show_page_scroll_area(ui, tab.id, tab.pending_scroll.take(), |ui, viewport| {
+                let out = show_page_scroll_area(ui, tab.id, tab.pending_scroll.take(), true, |ui, viewport| {
                     ui.set_min_size(vec2(content_size.x.max(viewport.width()), content_size.y));
                 });
                 tab.scroll = out.state.clamped_offset();

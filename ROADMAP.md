@@ -11,7 +11,7 @@ crates/
   bookmark-core   Rust API over MuPDF. The only crate that touches FFI.
                   Doc (open, page sizes, render, outline, metadata), ops (merge, split),
                   cache (per-thread MuPDF resource-cache cap).
-  bookmark-app    The viewer (egui/eframe on OpenGL). `bookmark [file.pdf]`
+  bookmark-app    The viewer (egui/eframe on wgpu/Metal). `bookmark [file.pdf]`
   bookmark-cli    `bm`: info, toc, merge, split, render, bench. Headless testing + scripting.
 ```
 
@@ -20,9 +20,9 @@ crates/
 | Decision | Choice | Why |
 |---|---|---|
 | PDF engine | **MuPDF** via `mupdf` crate (0.8), built with only `base14-fonts` | Fastest and leanest engine available; covers rendering, outlines, annotations, AcroForms, page grafting and image insertion in one library. Building without JS/XPS/EPUB/HTML/OCR keeps the binary at **8.8 MB**. License is **AGPL-3.0**, so Bookmark must be open source if distributed. |
-| GUI | **egui + eframe, glow (OpenGL) backend** | Immediate mode, so no retained widget tree; repaints only on input or when a page arrives, so **0% CPU when idle**. glow instead of wgpu: smaller binary, lower baseline. |
-| Threading | One **render worker thread** owns the `Doc` | MuPDF documents are thread-bound (`!Send`). The UI never blocks: each frame it posts the wanted-page list, which *replaces* the previous one, so pages scrolled past are never rendered. |
-| Memory | Textures only for visible pages ±1 prefetch. MuPDF store capped at **32 MB** per thread (default is 256 MB) | Memory scales with window size and zoom, not with document length. |
+| GUI | **egui + eframe, wgpu (Metal on macOS) backend** | Immediate mode, so no retained widget tree; repaints only on input or when a page arrives, so **0% CPU when idle**. wgpu instead of glow: no AppKit backing-store copies, **~48 MB less** baseline memory. |
+| Threading | One **worker thread** owns the `Doc`; up to **3 raster threads** draw pages | MuPDF documents are thread-bound (`!Send`), display lists are not: the worker records a page (cheap) and a raster thread replays it, decoding images in parallel. The UI never blocks: each frame it posts the wanted-page list, which *replaces* the previous one; renders of pages scrolled past are cancelled through a MuPDF cookie, and renders that finish after an edit are discarded. Slow documents prefetch 2–5 pages ahead depending on scroll speed. |
+| Memory | Textures only for visible pages, the next page in the reading direction, and the previous page at half resolution. MuPDF store capped at **32 MB** per thread (default is 256 MB). Blocks ≥ 1 MB (MuPDF and Rust) come from a pool (`bigalloc`) that is unmapped once the render worker idles | Memory scales with window size and zoom, not with document length. macOS malloc otherwise keeps freed large blocks as dirty memory (300+ MB after an image-heavy PDF) and `malloc_zone_pressure_relief` no longer releases them. |
 | Editing model | All edits go through MuPDF objects, then save **incrementally** where possible | Saving is fast and the original bytes stay intact. Annotations stay real PDF annotations, so other readers see them. |
 
 ### Measured (M1 prototype, Apple Silicon, release build)
@@ -32,7 +32,7 @@ crates/
 | Open + read all page sizes | 29 ms | 424 ms |
 | Render per page @ 2× (p50 / p95) | 3.2 / 3.9 ms | 7.7 / 21 ms |
 | Peak memory, render every page (`bm bench`) | 43 MB | 132 MB (was 480 MB with MuPDF's default cache) |
-| Viewer footprint, document open | 149 MB, of which ~93 MB is the empty-window baseline (49 MB = macOS retina backing surfaces) | — |
+| Viewer footprint, document open (1280×820 @2×) | 88 MB (was 155–180 MB on glow), of which ~63 MB is the empty-window baseline (33 MB = two Metal drawables) | — |
 
 ## Roadmap
 
@@ -52,9 +52,10 @@ crates/
 
 ### M2: Viewer polish and performance
 - **Tiled rendering at high zoom**: render only visible tiles. Today a page is capped at an 8192 px texture, which costs up to 256 MB at extreme zoom.
-- **Display-list cache** (`DisplayList` is `Send + Sync`) for a few pages, so re-zoom skips content-stream parsing; then **render on 2–4 threads**.
-- Low-res thumbnail pass first and the sharp pass second, so fast scrolling never shows blank pages.
-- Cancel in-flight renders via MuPDF `Cookie` when a page leaves the viewport.
+- [x] Render on up to 3 threads from display lists (`bookmark_core::RenderPlan`).
+- Display-list cache for a few pages, so re-zoom skips content-stream parsing.
+- Low-res first pass for image-heavy pages. MuPDF decodes JPEG 2000 at full resolution whatever the output size (≈180 ms per comic page even at ¼ scale), so this needs reduced-resolution decoding in MuPDF first.
+- [x] Cancel in-flight renders via MuPDF `Cookie` when a page leaves the viewport.
 - Lazy page sizes for huge files: read `/MediaBox` from the page tree instead of loading each page (424 ms → ~50 ms).
 - [x] Text selection (across pages; word and line snapping) and copy.
 - [x] Search: streamed from the worker between renders, starting at the reading position; matches marked; next/previous.

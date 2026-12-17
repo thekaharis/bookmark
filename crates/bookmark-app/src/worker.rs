@@ -8,16 +8,23 @@
 //! queue each frame (active tab only, visible center pages first) and polls
 //! finished [`Event`]s from a channel. Edits (annotations, form fills, rotations,
 //! undo/redo, saves, print exports) always execute in order ahead of rendering.
+//!
+//! Pages are rasterized on a small pool of render threads: the worker records a
+//! page as a display list ([`RenderPlan`], cheap) and a pool thread draws it, so
+//! image-heavy pages decode in parallel and the worker stays free for edits.
+//! Renders for pages that scroll away are cancelled; a render that finishes
+//! after its document was edited is discarded and redone.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use bookmark_core::{
-    Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, PageSize, PasswordRequired, Point, Quad, Snap,
-    TextSelection, WrongPassword,
+    Annot, Doc, Field, Hit, Link, Metadata, OutlineItem, PageInfo, PageSize, PasswordRequired, Point, Quad, RenderCancel,
+    RenderPlan, Snap, TextSelection, WrongPassword,
 };
 use eframe::egui;
 
@@ -69,7 +76,8 @@ pub enum Event {
     /// An encrypted PDF requires a password (`wrong = true` means the last attempt failed).
     PasswordRequired { doc: DocId, wrong: bool },
     /// Pre-converted `ColorImage` ready for GPU upload so the UI thread never copies pixels.
-    Rendered { job: Job, image: egui::ColorImage },
+    /// `render_ms` is how long rasterizing took, which steers how far ahead the UI prefetches.
+    Rendered { job: Job, image: egui::ColorImage, render_ms: f32 },
     RenderFailed { job: Job, error: String },
     /// One page was modified: refreshed annotations, fields, links, and page size.
     PageChanged { doc: DocId, page: usize, annots: Vec<Annot>, fields: Vec<Field>, links: Vec<Link>, size: PageSize },
@@ -111,6 +119,10 @@ struct Inbox {
     /// Coalesced to only the latest pointer position during a drag.
     select: Option<SelectRequest>,
     render_jobs: Vec<Job>,
+    /// Renders running on the pool, with the flag that cancels each.
+    in_flight: Vec<(Job, Arc<RenderCancel>)>,
+    /// How many renders may run at once (the pool size).
+    render_slots: usize,
     /// Runs one page at a time only when no higher-priority work is pending.
     search: Option<ActiveSearch>,
     /// Author recorded on new annotations.
@@ -124,8 +136,25 @@ impl Inbox {
             && self.close.is_empty()
             && self.edits.is_empty()
             && self.select.is_none()
-            && self.render_jobs.is_empty()
+            && self.next_render().is_none()
             && self.search.is_none()
+    }
+
+    /// The most urgent wanted page that isn't already rendering, if a pool slot is free.
+    fn next_render(&self) -> Option<usize> {
+        if self.in_flight.len() >= self.render_slots {
+            return None;
+        }
+        self.render_jobs.iter().position(|job| !self.in_flight.iter().any(|(running, _)| running == job))
+    }
+
+    /// Cancel running renders that `keep` rejects.
+    fn cancel_in_flight(&self, keep: impl Fn(&Job) -> bool) {
+        for (job, cancel) in &self.in_flight {
+            if !keep(job) {
+                cancel.cancel();
+            }
+        }
     }
 }
 
@@ -138,6 +167,7 @@ pub struct Worker {
 impl Worker {
     pub fn spawn(ctx: egui::Context) -> Self {
         let inbox: Arc<(Mutex<Inbox>, Condvar)> = Arc::default();
+        inbox.0.lock().unwrap().render_slots = render_threads();
         let (tx, events) = mpsc::channel();
         let handle = thread::Builder::new()
             .name("bookmark-render".into())
@@ -172,6 +202,7 @@ impl Worker {
                 inbox.close.push(doc);
             }
             inbox.render_jobs.retain(|job| job.doc != doc);
+            inbox.cancel_in_flight(|job| job.doc != doc);
             inbox.edits.retain(|(id, _)| *id != doc);
             if inbox.search.as_ref().is_some_and(|s| s.doc == doc) {
                 inbox.search = None;
@@ -209,10 +240,12 @@ impl Worker {
         self.update_inbox(|inbox| inbox.select = Some(request));
     }
 
-    /// Replace the pending render queue. Cheap to call every frame (no-op when unchanged).
+    /// Replace the pending render queue, cancelling running renders no longer
+    /// wanted (pages scrolled away, or a new zoom). Cheap to call every frame.
     pub fn want(&self, jobs: Vec<Job>) {
         let (lock, condvar) = &*self.inbox;
         let mut inbox = lock.lock().unwrap();
+        inbox.cancel_in_flight(|job| jobs.contains(job));
         if inbox.render_jobs != jobs {
             inbox.render_jobs = jobs;
             condvar.notify_one();
@@ -235,7 +268,8 @@ enum Task {
     Edit { doc: DocId, edit: Edit, author: String },
     Select(SelectRequest),
     Open { doc: DocId, path: PathBuf, password: Option<String> },
-    Render(Job),
+    /// Record a page and hand it to the pool (its slot is already reserved).
+    Render(Job, Arc<RenderCancel>),
     SearchPage { doc: DocId, generation: u64, needle: String, page: usize, searched: usize, total: usize },
 }
 
@@ -247,51 +281,113 @@ struct OpenDocument {
     redo_pages: Vec<Vec<usize>>,
 }
 
+/// How long the idle worker waits before trimming the large-block pool.
+/// The delay gives the UI thread time to upload and drop the last `ColorImage`
+/// it received; the pool is process-wide, so one trim frees both threads'
+/// cached blocks. New work arriving during the wait is picked up immediately.
+const IDLE_RELIEF_DELAY: Duration = Duration::from_millis(300);
+
+/// What the worker should do next after waiting on the inbox.
+enum Next {
+    Task(Task),
+    /// Nothing to do and work ran since the last release: return freed pages.
+    Relieve,
+    Quit,
+}
+
 fn worker_loop(inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Context) {
-    bookmark_core::set_thread_cache_limit(bookmark_core::DEFAULT_CACHE_BYTES);
+    // MuPDF's store is shared with the render pool (see `set_shared_cache_limit`).
+    let slots = inbox.0.lock().unwrap().render_slots;
+    let pool = RenderPool::spawn(slots, inbox.clone(), tx.clone(), ctx.clone());
 
     let mut docs: HashMap<DocId, OpenDocument> = HashMap::new();
     let mut ui_disconnected = false;
+    let mut relief_pending = false;
 
-    while let Some(task) = pop_next_task(&inbox, ui_disconnected) {
-        let events = dispatch_task(task, &mut docs);
-        if !ui_disconnected && !events.is_empty() {
-            for event in events {
-                if tx.send(event).is_err() {
-                    // UI has exited; keep draining queued edits/saves before terminating.
-                    ui_disconnected = true;
-                    break;
+    loop {
+        match pop_next_task(&inbox, ui_disconnected, relief_pending) {
+            Next::Task(task) => {
+                relief_pending = true;
+                let events = dispatch_task(task, &mut docs, &pool);
+                if !ui_disconnected && !events.is_empty() {
+                    for event in events {
+                        if tx.send(event).is_err() {
+                            // UI has exited; keep draining queued edits/saves before terminating.
+                            ui_disconnected = true;
+                            break;
+                        }
+                    }
+                    if !ui_disconnected {
+                        ctx.request_repaint();
+                    }
                 }
             }
-            if !ui_disconnected {
-                ctx.request_repaint();
+            Next::Relieve => {
+                bookmark_core::bigalloc::trim();
+                crate::mem::release_free_memory();
+                relief_pending = false;
             }
+            Next::Quit => break,
         }
     }
+    inbox.0.lock().unwrap().cancel_in_flight(|_| false);
+    pool.shut_down();
 }
 
 /// Block until work arrives and pop the highest-priority task:
 /// Close → Edit (including queued saves on exit) → Quit → Select → Open → Render → Search.
-fn pop_next_task(inbox: &(Mutex<Inbox>, Condvar), ui_disconnected: bool) -> Option<Task> {
+///
+/// When the inbox is idle, `relief_pending` was set by prior work, and the UI
+/// is still connected, wait briefly for new work before returning
+/// [`Next::Relieve`] so freed page buffers can be handed back to the OS.
+fn pop_next_task(inbox: &(Mutex<Inbox>, Condvar), ui_disconnected: bool, relief_pending: bool) -> Next {
     let (lock, condvar) = inbox;
-    let mut guard = condvar
-        .wait_while(lock.lock().unwrap(), |inbox| !inbox.quit && !ui_disconnected && inbox.is_idle())
-        .unwrap();
+    let mut guard = lock.lock().unwrap();
+
+    // Pool threads notify the condvar when a render finishes, freeing a slot.
+    while !guard.quit && !ui_disconnected && guard.is_idle() {
+        guard = if !relief_pending {
+            condvar.wait_while(guard, |inbox| !inbox.quit && inbox.is_idle()).unwrap()
+        } else if !guard.in_flight.is_empty() {
+            // Trim only once the pool is quiet too.
+            condvar.wait_while(guard, |inbox| !inbox.quit && inbox.is_idle() && !inbox.in_flight.is_empty()).unwrap()
+        } else {
+            let (guard, timeout) = condvar
+                .wait_timeout_while(guard, IDLE_RELIEF_DELAY, |inbox| {
+                    !inbox.quit && inbox.is_idle() && inbox.in_flight.is_empty()
+                })
+                .unwrap();
+            if timeout.timed_out() {
+                return Next::Relieve;
+            }
+            guard
+        };
+    }
 
     if !guard.close.is_empty() {
-        Some(Task::Close(std::mem::take(&mut guard.close)))
+        Next::Task(Task::Close(std::mem::take(&mut guard.close)))
     } else if !guard.edits.is_empty() {
         let (doc, edit) = guard.edits.remove(0);
-        Some(Task::Edit { doc, edit, author: guard.author.clone() })
+        Next::Task(Task::Edit { doc, edit, author: guard.author.clone() })
     } else if guard.quit || ui_disconnected {
-        None
+        Next::Quit
     } else if let Some(request) = guard.select.take() {
-        Some(Task::Select(request))
+        Next::Task(Task::Select(request))
     } else if !guard.open.is_empty() {
         let (doc, path, password) = guard.open.remove(0);
-        Some(Task::Open { doc, path, password })
-    } else if !guard.render_jobs.is_empty() {
-        Some(Task::Render(guard.render_jobs.remove(0)))
+        Next::Task(Task::Open { doc, path, password })
+    } else if let Some(index) = guard.next_render() {
+        let job = guard.render_jobs.remove(index);
+        match RenderCancel::new() {
+            Ok(cancel) => {
+                let cancel = Arc::new(cancel);
+                guard.in_flight.push((job, cancel.clone()));
+                Next::Task(Task::Render(job, cancel))
+            }
+            // Couldn't allocate a cancel flag (out of memory): a no-op task, so the
+            // job is simply asked for again next frame.
+            Err(_) => Next::Task(Task::Close(Vec::new())),
+        }
     } else {
         let search = guard.search.as_mut().expect("inbox is not idle");
         let page = search.remaining_pages.pop_front().unwrap_or(0);
@@ -307,15 +403,16 @@ fn pop_next_task(inbox: &(Mutex<Inbox>, Condvar), ui_disconnected: bool) -> Opti
         if search.remaining_pages.is_empty() {
             guard.search = None;
         }
-        Some(task)
+        Next::Task(task)
     }
 }
 
-fn dispatch_task(task: Task, docs: &mut HashMap<DocId, OpenDocument>) -> Vec<Event> {
+fn dispatch_task(task: Task, docs: &mut HashMap<DocId, OpenDocument>, pool: &RenderPool) -> Vec<Event> {
     match task {
         Task::Close(ids) => {
             for id in ids {
                 docs.remove(&id);
+                pool.forget(id);
             }
             Vec::new()
         }
@@ -332,6 +429,8 @@ fn dispatch_task(task: Task, docs: &mut HashMap<DocId, OpenDocument>) -> Vec<Eve
             }
             let Some(open) = docs.get_mut(&id) else { return Vec::new() };
             open.doc.set_author(Some(author));
+            // Renders of the old content still running must not land after the edit's events.
+            pool.invalidate(id);
             apply_edit(id, open, edit)
         }
         Task::Select(request) => {
@@ -355,25 +454,151 @@ fn dispatch_task(task: Task, docs: &mut HashMap<DocId, OpenDocument>) -> Vec<Eve
         Task::Open { doc, path, password } => match load_document(&path, password.as_deref()) {
             Ok((opened, info, outline, meta)) => {
                 docs.insert(doc, OpenDocument { doc: opened, undo_pages: Vec::new(), redo_pages: Vec::new() });
+                pool.invalidate(doc);
                 vec![Event::Opened { doc, info, outline, meta }]
             }
             Err(err) if err.downcast_ref::<PasswordRequired>().is_some() => vec![Event::PasswordRequired { doc, wrong: false }],
             Err(err) if err.downcast_ref::<WrongPassword>().is_some() => vec![Event::PasswordRequired { doc, wrong: true }],
             Err(err) => vec![Event::OpenFailed { doc, error: format!("{err:#}") }],
         },
-        Task::Render(job) => {
-            let Some(open) = docs.get(&job.doc) else { return Vec::new() };
-            match open.doc.render_rotated(job.page, job.scale, job.rotation) {
-                Ok(mut rendered) => {
-                    if let Some([paper, ink]) = job.recolor {
-                        recolor(&mut rendered.rgba, paper, ink);
-                    }
-                    let size = [rendered.width as usize, rendered.height as usize];
-                    vec![Event::Rendered { job, image: egui::ColorImage::from_rgba_premultiplied(size, &rendered.rgba) }]
+        Task::Render(job, cancel) => {
+            let plan = docs.get(&job.doc).map(|open| open.doc.render_plan(job.page, job.scale, job.rotation));
+            match plan {
+                Some(Ok(plan)) => {
+                    pool.submit(job, plan, cancel);
+                    Vec::new()
                 }
-                Err(err) => vec![Event::RenderFailed { job, error: format!("{err:#}") }],
+                Some(Err(err)) => {
+                    pool.release(&cancel);
+                    vec![Event::RenderFailed { job, error: format!("{err:#}") }]
+                }
+                None => {
+                    pool.release(&cancel); // document closed meanwhile
+                    Vec::new()
+                }
             }
         }
+    }
+}
+
+/// Render threads: two fewer than the cores (UI and worker), between 1 and 3.
+/// More would mostly add peak memory: each image-heavy page decodes into
+/// buffers several times its final size.
+fn render_threads() -> usize {
+    // `BOOKMARK_RENDER_THREADS` overrides it, for measuring.
+    let env = std::env::var("BOOKMARK_RENDER_THREADS").ok().and_then(|n| n.parse::<usize>().ok());
+    env.unwrap_or_else(|| thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).clamp(1, 3))).max(1)
+}
+
+/// A page handed to a pool thread.
+struct PoolTask {
+    job: Job,
+    plan: RenderPlan,
+    cancel: Arc<RenderCancel>,
+    /// The document's edit epoch when the plan was recorded.
+    epoch: u64,
+}
+
+/// State the worker and pool threads share.
+struct PoolShared {
+    inbox: Arc<(Mutex<Inbox>, Condvar)>,
+    /// Bumped on every edit of a document; results recorded under an older epoch are dropped.
+    epochs: Mutex<HashMap<DocId, u64>>,
+    ctx: egui::Context,
+}
+
+impl PoolShared {
+    /// Free the pool slot held by `cancel` and wake the worker to fill it.
+    fn release(&self, cancel: &Arc<RenderCancel>) {
+        let (lock, condvar) = &*self.inbox;
+        lock.lock().unwrap().in_flight.retain(|(_, c)| !Arc::ptr_eq(c, cancel));
+        condvar.notify_one();
+    }
+}
+
+struct RenderPool {
+    shared: Arc<PoolShared>,
+    tasks: Option<Sender<PoolTask>>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl RenderPool {
+    fn spawn(size: usize, inbox: Arc<(Mutex<Inbox>, Condvar)>, tx: Sender<Event>, ctx: egui::Context) -> Self {
+        let shared = Arc::new(PoolShared { inbox, epochs: Mutex::default(), ctx });
+        let (tasks, queue) = mpsc::channel::<PoolTask>();
+        let queue = Arc::new(Mutex::new(queue));
+        let threads = (0..size)
+            .map(|i| {
+                let (shared, queue, tx) = (shared.clone(), queue.clone(), tx.clone());
+                thread::Builder::new()
+                    .name(format!("bookmark-raster-{i}"))
+                    .spawn(move || pool_thread(&shared, &queue, &tx))
+                    .expect("spawn raster thread")
+            })
+            .collect();
+        Self { shared, tasks: Some(tasks), threads }
+    }
+
+    fn submit(&self, job: Job, plan: RenderPlan, cancel: Arc<RenderCancel>) {
+        let epoch = self.shared.epochs.lock().unwrap().get(&job.doc).copied().unwrap_or(0);
+        let task = PoolTask { job, plan, cancel, epoch };
+        if let Some(Err(mpsc::SendError(task))) = self.tasks.as_ref().map(|tasks| tasks.send(task)) {
+            self.release(&task.cancel);
+        }
+    }
+
+    fn release(&self, cancel: &Arc<RenderCancel>) {
+        self.shared.release(cancel);
+    }
+
+    /// Mark `doc`'s content as changed so renders recorded before now are discarded.
+    fn invalidate(&self, doc: DocId) {
+        *self.shared.epochs.lock().unwrap().entry(doc).or_default() += 1;
+    }
+
+    fn forget(&self, doc: DocId) {
+        self.shared.epochs.lock().unwrap().remove(&doc);
+    }
+
+    /// Stop accepting work and wait for the threads to finish their current page.
+    fn shut_down(mut self) {
+        self.tasks = None;
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn pool_thread(shared: &PoolShared, queue: &Mutex<Receiver<PoolTask>>, tx: &Sender<Event>) {
+    loop {
+        // Hold the queue lock only while waiting for the next task.
+        let Ok(PoolTask { job, plan, cancel, epoch }) = queue.lock().unwrap().recv() else { return };
+        let started = Instant::now();
+        let event = match plan.render(&cancel) {
+            Ok(mut rendered) => {
+                if let Some([paper, ink]) = job.recolor {
+                    recolor(bytemuck::cast_slice_mut(&mut rendered.rgba), paper, ink);
+                }
+                let size = [rendered.width as usize, rendered.height as usize];
+                let render_ms = started.elapsed().as_secs_f32() * 1000.0;
+                Some(Event::Rendered { job, image: color_image(size, rendered.rgba), render_ms })
+            }
+            Err(_) if cancel.is_cancelled() => None,
+            Err(err) => Some(Event::RenderFailed { job, error: format!("{err:#}") }),
+        };
+        drop(plan);
+        {
+            // Send while holding the epoch lock: an edit bumps the epoch before sending its
+            // own events, so a stale page can never arrive after the edit's `PageChanged`.
+            let epochs = shared.epochs.lock().unwrap();
+            if let Some(event) = event
+                && epochs.get(&job.doc).copied().unwrap_or(0) == epoch
+                && tx.send(event).is_ok()
+            {
+                shared.ctx.request_repaint();
+            }
+        }
+        shared.release(&cancel);
     }
 }
 
@@ -474,6 +699,22 @@ fn handle_save(
     events
 }
 
+/// Build a `ColorImage` from tightly packed premultiplied RGBA pixels, reusing
+/// the pixel buffer in place when possible so a full page is not copied.
+fn color_image(size: [usize; 2], rgba: Vec<u32>) -> egui::ColorImage {
+    let pixels: Vec<egui::Color32> = match bytemuck::allocation::try_cast_vec(rgba) {
+        Ok(pixels) => pixels,
+        Err((_, words)) => words
+            .into_iter()
+            .map(|px| {
+                let [r, g, b, a] = px.to_ne_bytes();
+                egui::Color32::from_rgba_premultiplied(r, g, b, a)
+            })
+            .collect(),
+    };
+    egui::ColorImage::new(size, pixels)
+}
+
 /// Recolor an opaque RGBA page for night reading: invert HSL lightness while
 /// preserving hue and saturation (black ink turns light, colored diagrams keep
 /// their hues), then map white → `paper` and black → `ink`.
@@ -509,6 +750,22 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn color_image_conversion_preserves_premultiplied_bytes() {
+        let size = [2, 2];
+        let bytes = [0, 0, 0, 255, 200, 30, 30, 255, 10, 20, 30, 128, 255, 255, 255, 255];
+        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|px| u32::from_ne_bytes(*px)).collect();
+        let ptr = words.as_ptr();
+        let image = color_image(size, words);
+        assert_eq!(image.pixels.as_ptr().cast::<u32>(), ptr, "pixels reuse the render buffer");
+        let expected = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
+        assert_eq!(image.size, expected.size);
+        assert_eq!(image.source_size, expected.source_size);
+        assert_eq!(image.pixels, expected.pixels);
+        let actual: Vec<u8> = image.pixels.iter().flat_map(|px| px.to_array()).collect();
+        assert_eq!(actual, bytes);
+    }
 
     #[test]
     fn recolor_maps_paper_and_ink_and_keeps_hue() {

@@ -9,6 +9,9 @@ use anyhow::{Result, bail};
 use bookmark_core::{DEFAULT_CACHE_BYTES, Doc, merge, parse_ranges, rotate_with_password, split_with_password};
 use clap::{Parser, Subcommand};
 
+#[global_allocator]
+static ALLOC: bookmark_core::bigalloc::PoolAllocator = bookmark_core::bigalloc::PoolAllocator;
+
 #[derive(Parser)]
 #[command(name = "bm", version, about = "Bookmark PDF tools")]
 struct Cli {
@@ -73,6 +76,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    bookmark_core::bigalloc::install_for_mupdf();
     let cli = Cli::parse();
     match run(cli.command, cli.password.as_deref(), &mut io::stdout().lock()) {
         // `bm toc big.pdf | head` closes the pipe early; treat that as normal exit.
@@ -179,7 +183,10 @@ fn cmd_render(file: &Path, page: usize, scale: f32, output: &Path, password: Opt
 
     // Binary PPM (P6) stores RGB without alpha.
     let mut ppm = format!("P6\n{} {}\n255\n", rendered.width, rendered.height).into_bytes();
-    ppm.extend(rendered.rgba.as_chunks::<4>().0.iter().flat_map(|px| &px[..3]));
+    ppm.extend(rendered.rgba.iter().flat_map(|px| {
+        let [r, g, b, _] = px.to_ne_bytes();
+        [r, g, b]
+    }));
     std::fs::write(output, ppm)?;
     writeln!(out, "rendered {}x{} in {elapsed_ms:.1} ms -> {}", rendered.width, rendered.height, output.display())?;
     Ok(())

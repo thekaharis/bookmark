@@ -76,19 +76,24 @@ impl Doc {
     /// Rasterizes once at full scale in the rotated orientation so text stays
     /// crisp and width/height swap cleanly for quarter turns.
     pub fn render_rotated(&self, page: usize, scale: f32, extra_rotation: i32) -> Result<RenderedPage> {
-        validate_rotation_degrees(extra_rotation)?;
-        let rotation = normalize_rotation(extra_rotation);
-        if rotation == 0 {
-            return self.render(page, scale);
-        }
+        self.render_with_matrix(page, view_transform(scale, extra_rotation)?)
+    }
+}
 
+/// Device transform for viewing a page at `scale` pixels per point, rotated
+/// clockwise by `extra_rotation` degrees (`0 | 90 | 180 | 270`).
+pub(crate) fn view_transform(scale: f32, extra_rotation: i32) -> Result<Matrix> {
+    validate_rotation_degrees(extra_rotation)?;
+    let rotation = normalize_rotation(extra_rotation);
+    let mut transform = Matrix::new_scale(scale, scale);
+    if rotation != 0 {
         // Rotate first, then scale: MuPDF transforms row vectors, so
         // `rotate · scale` rotates the page before scaling. In MuPDF's top-down
         // coordinate space, positive angles turn content clockwise.
-        let mut transform = Matrix::new_rotate(rotation as f32);
+        transform = Matrix::new_rotate(rotation as f32);
         transform.concat(Matrix::new_scale(scale, scale));
-        self.render_with_matrix(page, transform)
     }
+    Ok(transform)
 }
 
 #[cfg(test)]

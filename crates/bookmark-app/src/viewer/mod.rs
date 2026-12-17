@@ -21,6 +21,7 @@ mod chrome;
 mod commands;
 mod config_sync;
 mod devshot_driver;
+mod scroll_bench;
 mod events;
 mod sidebar;
 
@@ -106,6 +107,16 @@ pub struct Viewer {
     /// Page textures for the active tab only.
     pub(super) textures: HashMap<usize, PageTex>,
     pub(super) textures_for: Option<DocId>,
+    /// Reading direction for the active tab: +1 scrolling down/forward, -1 up.
+    pub(super) scroll_direction: i8,
+    /// Vertical scroll offset and zoom of the active tab on the previous frame (None after tab switch).
+    pub(super) last_scroll_y: Option<(f32, f32)>,
+    /// Pages the canvas asked the worker for on the last frame.
+    pub(super) wanted_jobs: Vec<crate::worker::Job>,
+    /// Smoothed time to render one page of the active document, in ms (0 = unknown).
+    pub(super) render_ms: f32,
+    /// Smoothed vertical scroll speed of the active tab, in points per second.
+    pub(super) scroll_speed: f32,
     /// True when every visible page has a sharp texture at the target scale.
     pub(super) idle: bool,
     pub(super) window_title: String,
@@ -159,6 +170,7 @@ pub struct Viewer {
     pub(super) active_font: Option<String>,
 
     pub(super) shot: Option<DevShot>,
+    scroll_bench: Option<scroll_bench::ScrollBench>,
 }
 
 impl Viewer {
@@ -177,6 +189,11 @@ impl Viewer {
             next_id: 1,
             textures: HashMap::new(),
             textures_for: None,
+            scroll_direction: 1,
+            last_scroll_y: None,
+            wanted_jobs: Vec::new(),
+            render_ms: 0.0,
+            scroll_speed: 0.0,
             idle: true,
             window_title: String::new(),
             sidebar_open: view.sidebar,
@@ -218,6 +235,7 @@ impl Viewer {
             unsaved: UnsavedConfig::default(),
             active_font: None,
             shot,
+            scroll_bench: scroll_bench::ScrollBench::from_env(),
         };
 
         viewer.apply_config(ctx);
@@ -527,7 +545,7 @@ impl eframe::App for Viewer {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         for index in 0..self.tabs.len() {
             self.remember_tab(index);
         }
@@ -647,6 +665,9 @@ impl eframe::App for Viewer {
         }
 
         self.fill.end_frame();
+        if let Some(bench) = self.scroll_bench.take() {
+            self.scroll_bench = Some(self.drive_scroll_bench(&ctx, bench));
+        }
         if let Some(shot) = self.shot.take() {
             self.shot = Some(self.drive_shot(&ctx, shot));
         }

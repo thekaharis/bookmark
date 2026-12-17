@@ -40,8 +40,7 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn pixel(r: &RenderedPage, x: u32, y: u32) -> [u8; 4] {
-    let i = ((y * r.width + x) * 4) as usize;
-    [r.rgba[i], r.rgba[i + 1], r.rgba[i + 2], r.rgba[i + 3]]
+    r.rgba[(y * r.width + x) as usize].to_ne_bytes()
 }
 
 fn is_dark(r: &RenderedPage, x: u32, y: u32) -> bool {
@@ -175,3 +174,37 @@ fn ops_rotate_in_place_and_to_a_copy() {
     let _ = std::fs::remove_dir_all(src.parent().unwrap());
 }
 
+
+#[test]
+fn render_plans_match_direct_rendering_on_other_threads() {
+    let path = temp("plan.pdf");
+    sample_pdf(&path);
+    let mut doc = Doc::open(&path).unwrap();
+    // Highlight so annotations are part of the comparison too.
+    doc.add_highlight(0, &[[(70.0, 70.0), (300.0, 70.0), (70.0, 100.0), (300.0, 100.0)]], [1.0, 0.86, 0.36])
+        .unwrap();
+    for rotation in [0, 90, 180, 270] {
+        let direct = doc.render_rotated(0, 1.5, rotation).unwrap();
+        let plan = doc.render_plan(0, 1.5, rotation).unwrap();
+        // Render on another thread, as the viewer's render pool does.
+        let planned = std::thread::spawn(move || plan.render(&bookmark_core::RenderCancel::new().unwrap()).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!((planned.width, planned.height), (direct.width, direct.height), "rotation {rotation}");
+        assert!(planned.rgba == direct.rgba, "rotation {rotation}: pixels differ");
+    }
+}
+
+#[test]
+fn a_cancelled_render_plan_reports_cancellation() {
+    let path = temp("cancel.pdf");
+    sample_pdf(&path);
+    let doc = Doc::open(&path).unwrap();
+    let plan = doc.render_plan(0, 1.0, 0).unwrap();
+    let cancel = bookmark_core::RenderCancel::new().unwrap();
+    assert!(!cancel.is_cancelled());
+    cancel.cancel();
+    assert!(cancel.is_cancelled());
+    assert!(plan.render(&cancel).is_err());
+    assert!(doc.render_plan(5, 1.0, 0).is_err(), "out-of-range page");
+}

@@ -353,9 +353,10 @@ fn tab_command(tab: &mut Tab, cmd: Cmd, scroll_step: f32, view_height: f32) -> O
 fn reveal_span(tab: &mut Tab, page: usize, top: f32, bottom: f32, view_height: f32) {
     let Some(doc) = tab.doc() else { return };
     let (Some(size), Some(&page_top)) = (doc.sizes.get(page), doc.page_tops.get(page)) else { return };
-    let content_y = |page_y: f32| page_top + (page_y - size.y0) * tab.zoom;
+    let page_zoom = doc.page_zoom(page, tab.zoom);
+    let content_y = |page_y: f32| page_top + (page_y - size.y0) * page_zoom;
     let already_visible = content_y(top) >= tab.scroll.y + 56.0 && content_y(bottom) <= tab.scroll.y + view_height - 72.0;
     if !already_visible {
-        tab.jump_to(page, Some((top - size.y0 - view_height * 0.35 / tab.zoom).max(0.0)));
+        tab.jump_to(page, Some((top - size.y0 - view_height * 0.35 / page_zoom).max(0.0)));
     }
 }

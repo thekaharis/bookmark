@@ -28,12 +28,11 @@ pub enum Fit {
 const STACK_MARGIN: f32 = 28.0;
 /// Offset below the top of the viewport where jumps land so pages aren't flush.
 const JUMP_INSET: f32 = STACK_MARGIN - 8.0;
-/// Horizontal breathing room around pages in fit-width mode.
-const SIDE_MARGIN: f32 = 44.0;
+/// Horizontal room around pages in fit-width mode: the stack margin on each side,
+/// so a fitted page spans the canvas without needing a horizontal scroll.
+const SIDE_MARGIN: f32 = STACK_MARGIN;
 /// Vertical room reserved in fit-page mode (margins + floating page pill).
 const FIT_PAGE_MARGIN: f32 = 92.0;
-/// Fit-width caps here so wide monitors show a comfortable column instead of giant text.
-const MAX_FIT_ZOOM: f32 = 1.5;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
 
@@ -53,6 +52,14 @@ pub struct OpenDoc {
     pub titles_lower: Vec<String>,
     pub max_width: f32,
     pub max_height: f32,
+    /// The most common page width, which fit-width sizes to the canvas.
+    pub typical_width: f32,
+    /// Per-page multiplier on the tab zoom. All 1.0, except in fit-width mode, where
+    /// each page is scaled so it spans the same width (spreads, odd-sized and
+    /// rotated pages included).
+    pub page_scale: Vec<f32>,
+    /// Whether `page_scale` currently holds the fit-width scales.
+    pub scaled_to_width: bool,
     pub meta: Metadata,
     /// Content-space Y coordinate of each page's top edge at `layout_zoom`.
     pub page_tops: Vec<f32>,
@@ -80,6 +87,8 @@ impl OpenDoc {
         let titles_lower = outline.iter().map(|item| item.title.to_lowercase()).collect();
         let max_width = sizes.iter().map(|s| s.width).fold(0.0, f32::max);
         let max_height = sizes.iter().map(|s| s.height).fold(0.0, f32::max);
+        let typical_width = typical_width(&sizes);
+        let page_scale = vec![1.0; sizes.len()];
         Self {
             base_sizes: sizes.clone(),
             view_rotations: vec![0; sizes.len()],
@@ -90,6 +99,9 @@ impl OpenDoc {
             titles_lower,
             max_width,
             max_height,
+            typical_width,
+            page_scale,
+            scaled_to_width: false,
             meta,
             page_tops: Vec::new(),
             content_size: Vec2::ZERO,
@@ -176,16 +188,32 @@ impl OpenDoc {
     fn recompute_max_bounds(&mut self) {
         self.max_width = self.sizes.iter().map(|s| s.width).fold(0.0, f32::max);
         self.max_height = self.sizes.iter().map(|s| s.height).fold(0.0, f32::max);
+        self.typical_width = typical_width(&self.sizes);
+    }
+
+    /// Zoom for `page`: the tab zoom times that page's fit-width scale.
+    pub fn page_zoom(&self, page: usize, zoom: f32) -> f32 {
+        zoom * self.page_scale.get(page).copied().unwrap_or(1.0)
+    }
+
+    /// Scale every page to `typical_width` (fit width) or back to a uniform zoom.
+    fn set_page_scales(&mut self, to_width: bool) {
+        self.page_scale.resize(self.sizes.len(), 1.0);
+        for (scale, size) in self.page_scale.iter_mut().zip(&self.sizes) {
+            *scale = if to_width && size.width > 0.0 { self.typical_width / size.width } else { 1.0 };
+        }
+        self.scaled_to_width = to_width;
     }
 
     pub fn relayout(&mut self, zoom: f32, gap: f32) {
         self.page_tops.clear();
         let mut y = STACK_MARGIN;
         let mut widest: f32 = 0.0;
-        for size in &self.sizes {
+        for (page, size) in self.sizes.iter().enumerate() {
+            let page_zoom = self.page_zoom(page, zoom);
             self.page_tops.push(y);
-            y += size.height * zoom + gap;
-            widest = widest.max(size.width * zoom);
+            y += size.height * page_zoom + gap;
+            widest = widest.max(size.width * page_zoom);
         }
         // Extra 56 pt at the bottom leaves room below the last page for the floating page pill.
         self.content_size = vec2(widest + 2.0 * STACK_MARGIN, y - gap + STACK_MARGIN + 56.0);
@@ -216,6 +244,25 @@ fn rotated_size(size: PageSize, rotation: i32) -> PageSize {
     }
 }
 
+/// The most common page width (to the nearest point), preferring the narrower width on
+/// ties. Fit width sizes this to the canvas, so occasional spreads don't shrink every page.
+fn typical_width(sizes: &[PageSize]) -> f32 {
+    let mut widths: Vec<i64> = sizes.iter().map(|s| s.width.round() as i64).collect();
+    widths.sort_unstable();
+    let mut best = (0usize, 0i64);
+    for run in widths.chunk_by(|a, b| a == b) {
+        if run.len() > best.0 {
+            best = (run.len(), run[0]);
+        }
+    }
+    // Use an actual page width from that group so its scale is exactly 1.
+    sizes
+        .iter()
+        .map(|s| s.width)
+        .find(|w| w.round() as i64 == best.1)
+        .unwrap_or(1.0)
+}
+
 /// Convert a vertical scroll offset into `(page, offset_pt)` at `zoom`.
 fn position_at(doc: &OpenDoc, scroll_y: f32, zoom: f32) -> Option<Pos> {
     if doc.page_tops.is_empty() {
@@ -223,7 +270,7 @@ fn position_at(doc: &OpenDoc, scroll_y: f32, zoom: f32) -> Option<Pos> {
     }
     let content_y = scroll_y + JUMP_INSET;
     let page = doc.page_at(content_y);
-    let offset_pt = ((content_y - doc.page_tops[page]) / zoom.max(1e-6)).max(0.0);
+    let offset_pt = ((content_y - doc.page_tops[page]) / doc.page_zoom(page, zoom).max(1e-6)).max(0.0);
     Some((page, offset_pt))
 }
 
@@ -337,31 +384,35 @@ impl Tab {
     /// Recompute fit zoom, lay out pages `gap` points apart, and resolve any pending jump.
     pub fn layout(&mut self, viewport: Vec2, gap: f32) {
         let DocState::Ready(doc) = &mut self.state else { return };
-        let fit_w = (viewport.x - 2.0 * SIDE_MARGIN) / doc.max_width;
+        let fit_width_px = viewport.x - 2.0 * SIDE_MARGIN;
         let fit_zoom = match self.fit {
             Fit::None => None,
-            Fit::Width => Some(fit_w),
-            Fit::Page => Some(fit_w.min((viewport.y - FIT_PAGE_MARGIN) / doc.max_height)),
+            // Every page is scaled to `typical_width` (see `page_scale`), so this fills the canvas.
+            Fit::Width => Some(fit_width_px / doc.typical_width),
+            Fit::Page => Some((fit_width_px / doc.max_width).min((viewport.y - FIT_PAGE_MARGIN) / doc.max_height)),
         };
 
-        if let Some(target_zoom) = fit_zoom.map(|z| z.clamp(MIN_ZOOM, MAX_FIT_ZOOM))
+        if let Some(target_zoom) = fit_zoom.map(|z| z.clamp(MIN_ZOOM, MAX_ZOOM))
             && (target_zoom - self.zoom).abs() > 1e-3
         {
             self.zoom = target_zoom;
         }
 
-        if doc.layout_zoom != self.zoom || doc.layout_gap != gap {
+        let to_width = self.fit == Fit::Width;
+        if doc.layout_zoom != self.zoom || doc.layout_gap != gap || doc.scaled_to_width != to_width {
             let prev_zoom = doc.layout_zoom;
-            let zoom_changed = prev_zoom > 0.0 && prev_zoom != self.zoom;
+            // Entering or leaving fit width rescales pages even when the tab zoom is unchanged.
+            let zoom_changed = prev_zoom > 0.0 && (prev_zoom != self.zoom || doc.scaled_to_width != to_width);
             // Keep the exact document point at viewport center fixed across zoom changes
             // (page gaps don't scale with zoom, so multiplying scroll.y by zoom ratio drifts).
             let zoom_anchor = if self.pending_jump.is_none() && zoom_changed && !doc.page_tops.is_empty() {
                 let center_y = self.scroll.y + viewport.y / 2.0;
                 let page = doc.page_at(center_y);
-                let offset_pt = (center_y - doc.page_tops[page]) / prev_zoom;
+                let prev_page_zoom = doc.page_zoom(page, prev_zoom);
+                let offset_pt = (center_y - doc.page_tops[page]) / prev_page_zoom;
                 let old_content_w = doc.content_size.x.max(viewport.x);
                 let dx_from_center = (self.scroll.x + viewport.x / 2.0) - old_content_w / 2.0;
-                Some((page, offset_pt, dx_from_center, self.zoom / prev_zoom))
+                Some((page, offset_pt, dx_from_center, prev_page_zoom))
             } else {
                 None
             };
@@ -374,10 +425,13 @@ impl Tab {
                 None
             };
 
+            doc.set_page_scales(to_width);
             doc.relayout(self.zoom, gap);
 
-            if let Some((page, offset_pt, dx_from_center, ratio)) = zoom_anchor {
-                let new_y = (doc.page_tops[page] + offset_pt * self.zoom - viewport.y / 2.0).max(0.0);
+            if let Some((page, offset_pt, dx_from_center, prev_page_zoom)) = zoom_anchor {
+                let page_zoom = doc.page_zoom(page, self.zoom);
+                let ratio = page_zoom / prev_page_zoom;
+                let new_y = (doc.page_tops[page] + offset_pt * page_zoom - viewport.y / 2.0).max(0.0);
                 let new_content_w = doc.content_size.x.max(viewport.x);
                 let new_x = (new_content_w / 2.0 + dx_from_center * ratio - viewport.x / 2.0).max(0.0);
                 self.pending_scroll = Some(vec2(new_x, new_y));
@@ -390,7 +444,7 @@ impl Tab {
             && let Some(last_page) = doc.sizes.len().checked_sub(1)
         {
             let page = page.min(last_page);
-            let target_y = doc.page_tops[page] + top_pt.unwrap_or(0.0) * self.zoom - JUMP_INSET;
+            let target_y = doc.page_tops[page] + top_pt.unwrap_or(0.0) * doc.page_zoom(page, self.zoom) - JUMP_INSET;
             // Clamp only once `max_scroll` has been measured (it is zero before frame 1).
             let clamped_y = if self.max_scroll.y > 0.0 { target_y.clamp(0.0, self.max_scroll.y) } else { target_y.max(0.0) };
             self.pending_scroll = Some(vec2(self.scroll.x, clamped_y));
@@ -685,6 +739,48 @@ mod tests {
         assert!((800.0 * tab.zoom - (700.0 - FIT_PAGE_MARGIN)).abs() < 0.5);
         tab.toggle_fit(Fit::Page);
         assert_eq!(tab.fit, Fit::None);
+    }
+
+    /// A comic: single pages 477 pt wide with a double-page spread every fourth page.
+    fn comic_tab() -> Tab {
+        let single = PageSize { width: 477.0, height: 733.0, ..Default::default() };
+        let spread = PageSize { width: 954.0, height: 733.0, ..Default::default() };
+        let sizes = (0..12).map(|i| if i % 4 == 3 { spread } else { single }).collect();
+        let mut tab = Tab::new(1, "comic.pdf".into(), Zoom::FitWidth);
+        tab.state = DocState::Ready(OpenDoc::new(sizes, Vec::new(), Metadata::default()));
+        tab
+    }
+
+    #[test]
+    fn fit_width_fills_the_canvas_with_every_page() {
+        let mut tab = comic_tab();
+        let viewport = vec2(1400.0, 800.0);
+        tab.layout(viewport, 16.0);
+        let doc = tab.doc().unwrap();
+        assert_eq!(doc.typical_width, 477.0, "occasional spreads don't set the width");
+        let fitted = viewport.x - 2.0 * SIDE_MARGIN;
+        for (page, size) in doc.sizes.iter().enumerate() {
+            let shown = size.width * doc.page_zoom(page, tab.zoom);
+            assert!((shown - fitted).abs() < 0.01, "page {page} spans {shown}, not {fitted}");
+        }
+        // Wider than 150 %: fit width is no longer capped on large canvases.
+        assert!(tab.zoom > 2.0);
+        assert!(doc.content_size.x <= viewport.x + 0.01, "no sideways scrolling when fitted");
+    }
+
+    #[test]
+    fn leaving_fit_width_restores_true_page_sizes_and_keeps_position() {
+        let mut tab = comic_tab();
+        let viewport = vec2(900.0, 700.0);
+        tab.layout(viewport, 16.0);
+        tab.scroll = vec2(0.0, tab.doc().unwrap().page_tops[5] - JUMP_INSET);
+        tab.toggle_fit(Fit::Width);
+        tab.layout(viewport, 16.0);
+        let doc = tab.doc().unwrap();
+        assert!(doc.page_scale.iter().all(|&s| s == 1.0));
+        assert!((doc.sizes[3].width * doc.page_zoom(3, tab.zoom) - 2.0 * doc.sizes[0].width * tab.zoom).abs() < 0.01);
+        let center = tab.pending_scroll.expect("re-anchored").y + viewport.y / 2.0;
+        assert_eq!(doc.page_at(center), 5, "the page in the middle of the view stays there");
     }
 
     #[test]

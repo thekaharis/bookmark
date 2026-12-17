@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use mupdf::pdf::PdfDocument;
-use mupdf::{Colorspace, DestinationKind, Device, Matrix, MetadataName, Pixmap, TextPage};
+use mupdf::{Colorspace, DestinationKind, Matrix, MetadataName, Pixmap, TextPage};
 
 use crate::fs_util::{FileStamp, path_to_str};
 
@@ -82,11 +82,12 @@ pub struct OutlineItem {
 }
 
 /// A rendered page: opaque, premultiplied RGBA, tightly packed (`width * 4` bytes per row).
-/// Matches what the GPU expects, so the UI uploads it without conversion.
+/// Each pixel is one native-endian `u32` whose `to_ne_bytes()` is `[r, g, b, a]`, so the UI can
+/// reinterpret the buffer as `Color32` pixels without copying.
 pub struct RenderedPage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Vec<u32>,
 }
 
 /// Unlock an encrypted MuPDF document using `password`.
@@ -230,21 +231,24 @@ impl Doc {
         let bounds = page.bounds()?.transform(&transform).round();
         let mut pixmap = Pixmap::new_with_rect(&Colorspace::device_rgb(), bounds, true)?;
         pixmap.clear_with(255)?;
-        page.run(&Device::from_pixmap(&pixmap)?, &transform)?; // device closes on drop
+        crate::render::draw_into(&pixmap, |device| Ok(page.run(device, &transform)?))?;
         Ok(rendered_page_from_pixmap(&pixmap))
     }
 }
 
 /// Copy a pixmap's tightly packed RGBA samples into a [`RenderedPage`].
-fn rendered_page_from_pixmap(pixmap: &Pixmap) -> RenderedPage {
+pub(crate) fn rendered_page_from_pixmap(pixmap: &Pixmap) -> RenderedPage {
     let (width, height) = (pixmap.width(), pixmap.height());
     let row_bytes = width as usize * 4;
     let stride = pixmap.stride() as usize;
     let samples = pixmap.samples();
-    let rgba = if stride == row_bytes {
-        samples[..row_bytes * height as usize].to_vec()
+    let mut rgba = Vec::with_capacity(width as usize * height as usize);
+    if stride == row_bytes {
+        rgba.extend(samples[..row_bytes * height as usize].as_chunks::<4>().0.iter().map(|px| u32::from_ne_bytes(*px)));
     } else {
-        samples.chunks(stride).flat_map(|row| &row[..row_bytes]).copied().collect()
-    };
+        for row in samples.chunks(stride) {
+            rgba.extend(row[..row_bytes].as_chunks::<4>().0.iter().map(|px| u32::from_ne_bytes(*px)));
+        }
+    }
     RenderedPage { width, height, rgba }
 }

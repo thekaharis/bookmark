@@ -72,9 +72,17 @@ impl Viewer {
                     tab.state = DocState::Locked { wrong, input: String::new(), focus: true, reveal: false };
                 }
             }
-            Event::Rendered { job, image } => {
+            Event::Rendered { job, image, render_ms } => {
                 if self.active != Some(job.doc) || self.textures_for != Some(job.doc) {
                     return; // user switched tabs while this page was rendering
+                }
+                // Smoothed render cost of the active document; slow documents prefetch further.
+                self.render_ms = if self.render_ms == 0.0 { render_ms } else { 0.7 * self.render_ms + 0.3 * render_ms };
+                // Pages render in parallel, so a result can arrive after the view moved on
+                // (a superseded zoom, or a half-size page that is visible again). Don't let
+                // it replace a texture; the wanted render is on its way.
+                if !self.wanted_jobs.contains(&job) && self.textures.contains_key(&job.page) {
+                    return;
                 }
                 let bytes = image.pixels.len() * 4;
                 match self.textures.get_mut(&job.page) {

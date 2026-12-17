@@ -7,5 +7,8 @@ license.workspace = true
 [dependencies]
 mupdf.workspace = true
 anyhow.workspace = true
-# Only used for one call the safe wrapper doesn't expose yet (resource-cache size).
+# Raw calls the safe wrapper does not expose yet (resource-cache size, allocator, undo journal).
 mupdf-sys = { version = "0.8", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

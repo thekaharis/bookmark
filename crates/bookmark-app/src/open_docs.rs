@@ -43,8 +43,33 @@ pub fn install() {
     use objc2::{MainThreadMarker, class, msg_send, sel};
     use objc2_foundation::{NSArray, NSURL};
 
-    extern "C-unwind" fn open_urls(_this: &AnyObject, _sel: Sel, _app: &AnyObject, urls: &NSArray<NSURL>) {
+    extern "C-unwind" fn open_urls(_this: &AnyObject, _sel: Sel, app: &AnyObject, urls: &NSArray<NSURL>) {
         push(urls.iter().filter_map(|u| u.to_file_path()));
+        bring_to_front(app);
+    }
+
+    /// Activate the app and raise its windows, restoring a minimized one. Making a
+    /// full-screen window key switches to its Space, so the document is in view.
+    fn bring_to_front(app: &AnyObject) {
+        // SAFETY: called on the main thread from an NSApplication delegate callback;
+        // these are plain NSApplication/NSWindow messages with matching signatures.
+        unsafe {
+            // `activateIgnoringOtherApps:` rather than `activate`, which macOS may decline.
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+            let windows: Retained<NSArray<AnyObject>> = msg_send![app, windows];
+            for window in windows.iter() {
+                let minimized: bool = msg_send![&window, isMiniaturized];
+                let visible: bool = msg_send![&window, isVisible];
+                let main_capable: bool = msg_send![&window, canBecomeMainWindow];
+                if !main_capable || !(minimized || visible) {
+                    continue;
+                }
+                if minimized {
+                    let _: () = msg_send![&window, deminiaturize: Option::<&AnyObject>::None];
+                }
+                let _: () = msg_send![&window, makeKeyAndOrderFront: Option::<&AnyObject>::None];
+            }
+        }
     }
 
     if MainThreadMarker::new().is_none() {
