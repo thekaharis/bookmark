@@ -121,6 +121,9 @@ struct Inbox {
     render_jobs: Vec<Job>,
     /// Renders running on the pool, with the flag that cancels each.
     in_flight: Vec<(Job, Arc<RenderCancel>)>,
+    /// Finished renders the UI may not have picked up yet. It keeps asking for a page
+    /// until its result arrives, so these aren't started again while still wanted.
+    delivered: Vec<Job>,
     /// How many renders may run at once (the pool size).
     render_slots: usize,
     /// Runs one page at a time only when no higher-priority work is pending.
@@ -145,7 +148,9 @@ impl Inbox {
         if self.in_flight.len() >= self.render_slots {
             return None;
         }
-        self.render_jobs.iter().position(|job| !self.in_flight.iter().any(|(running, _)| running == job))
+        self.render_jobs
+            .iter()
+            .position(|job| !self.in_flight.iter().any(|(running, _)| running == job) && !self.delivered.contains(job))
     }
 
     /// Cancel running renders that `keep` rejects.
@@ -246,6 +251,8 @@ impl Worker {
         let (lock, condvar) = &*self.inbox;
         let mut inbox = lock.lock().unwrap();
         inbox.cancel_in_flight(|job| jobs.contains(job));
+        // A page asked for again after the UI dropped it (scrolled away and back) renders anew.
+        inbox.delivered.retain(|job| jobs.contains(job));
         if inbox.render_jobs != jobs {
             inbox.render_jobs = jobs;
             condvar.notify_one();
@@ -510,8 +517,15 @@ struct PoolShared {
 impl PoolShared {
     /// Free the pool slot held by `cancel` and wake the worker to fill it.
     fn release(&self, cancel: &Arc<RenderCancel>) {
+        self.finish(cancel, None);
+    }
+
+    /// Like [`Self::release`], also recording a result that was sent to the UI.
+    fn finish(&self, cancel: &Arc<RenderCancel>, delivered: Option<Job>) {
         let (lock, condvar) = &*self.inbox;
-        lock.lock().unwrap().in_flight.retain(|(_, c)| !Arc::ptr_eq(c, cancel));
+        let mut inbox = lock.lock().unwrap();
+        inbox.in_flight.retain(|(_, c)| !Arc::ptr_eq(c, cancel));
+        inbox.delivered.extend(delivered);
         condvar.notify_one();
     }
 }
@@ -553,7 +567,11 @@ impl RenderPool {
 
     /// Mark `doc`'s content as changed so renders recorded before now are discarded.
     fn invalidate(&self, doc: DocId) {
-        *self.shared.epochs.lock().unwrap().entry(doc).or_default() += 1;
+        let mut epochs = self.shared.epochs.lock().unwrap();
+        *epochs.entry(doc).or_default() += 1;
+        // Its pages must render again even where the UI already has them. Done under the
+        // epoch lock, which raster threads hold from sending a result to recording it.
+        self.shared.inbox.0.lock().unwrap().delivered.retain(|job| job.doc != doc);
     }
 
     fn forget(&self, doc: DocId) {
@@ -587,18 +605,15 @@ fn pool_thread(shared: &PoolShared, queue: &Mutex<Receiver<PoolTask>>, tx: &Send
             Err(err) => Some(Event::RenderFailed { job, error: format!("{err:#}") }),
         };
         drop(plan);
-        {
-            // Send while holding the epoch lock: an edit bumps the epoch before sending its
-            // own events, so a stale page can never arrive after the edit's `PageChanged`.
-            let epochs = shared.epochs.lock().unwrap();
-            if let Some(event) = event
-                && epochs.get(&job.doc).copied().unwrap_or(0) == epoch
-                && tx.send(event).is_ok()
-            {
-                shared.ctx.request_repaint();
-            }
+        // Send while holding the epoch lock: an edit bumps the epoch before sending its
+        // own events, so a stale page can never arrive after the edit's `PageChanged`.
+        let epochs = shared.epochs.lock().unwrap();
+        let sent = event.is_some_and(|event| epochs.get(&job.doc).copied().unwrap_or(0) == epoch && tx.send(event).is_ok());
+        if sent {
+            shared.ctx.request_repaint();
         }
-        shared.release(&cancel);
+        shared.finish(&cancel, sent.then_some(job));
+        drop(epochs);
     }
 }
 
@@ -810,6 +825,48 @@ mod tests {
                 return ev;
             }
         }
+    }
+
+    #[test]
+    fn finished_pages_render_again_only_when_asked_anew_or_edited() {
+        let dir = std::env::temp_dir().join(format!("bookmark-worker-delivered-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.pdf");
+        sample_pdf(&path);
+
+        let w = Worker::spawn(egui::Context::default());
+        w.open(1, path);
+        wait_for_event(&w, |e| matches!(e, Event::Opened { .. }));
+        let job = Job { doc: 1, page: 0, scale: 1.0, recolor: None, rotation: 0 };
+        let rendered = |e: &Event| matches!(e, Event::Rendered { job: j, .. } if *j == job);
+        let no_render_within = |w: &Worker, ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                // The UI keeps asking every frame until it has picked the result up.
+                w.want(vec![job]);
+                if let Ok(ev) = w.events.recv_timeout(left.min(Duration::from_millis(20))) {
+                    assert!(!rendered(&ev), "page rendered again while its result was pending");
+                }
+            }
+        };
+
+        w.want(vec![job]);
+        wait_for_event(&w, rendered);
+        no_render_within(&w, 300);
+
+        // Dropped (scrolled away) and wanted again: renders anew.
+        w.want(Vec::new());
+        w.want(vec![job]);
+        wait_for_event(&w, rendered);
+        no_render_within(&w, 100);
+
+        // An edit changes the page, so the same job renders again.
+        w.edit(1, Edit::Ink { page: 0, strokes: vec![vec![(80.0, 80.0), (200.0, 120.0)]], color: [1.0, 0.0, 0.0], width: 2.0 });
+        wait_for_event(&w, |e| matches!(e, Event::PageChanged { .. }));
+        w.want(vec![job]);
+        wait_for_event(&w, rendered);
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

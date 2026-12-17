@@ -25,3 +25,10 @@ opt-level = 3
 # MuPDF is C; keep it optimized even in debug builds so dev rendering isn't painfully slow.
 [profile.dev.package."*"]
 opt-level = 2
+
+# mupdf-sys 0.8.0 plus one build-time source patch: MuPDF serializes every JPEG 2000
+# decode behind a global lock, which made parallel page rendering of scanned books and
+# comics wait on each other. The fork makes that decode thread-local instead
+# (branch bookmark-0.8.0; see the commit message there). Drop this once upstream has it.
+[patch.crates-io]
+mupdf-sys = { git = "https://github.com/thekaharis/mupdf-rs", rev = "35d0d2e97c8a069bc68a06a5465a7476da23be68" }

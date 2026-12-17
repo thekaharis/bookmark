@@ -72,6 +72,9 @@ enum Command {
         /// MuPDF resource cache in MB, as the viewer uses (0 = MuPDF's default, 256 MB).
         #[arg(short, long, default_value_t = DEFAULT_CACHE_BYTES >> 20)]
         cache_mb: usize,
+        /// Rasterize on this many threads, with pages recorded on one thread as the viewer does.
+        #[arg(short, long, default_value_t = 1)]
+        threads: usize,
     },
 }
 
@@ -95,7 +98,7 @@ fn run(command: Command, password: Option<&str>, out: &mut impl Write) -> Result
             cmd_rotate(&file, degrees, pages.as_deref(), output.as_deref(), password, out)
         }
         Command::Render { file, page, scale, output } => cmd_render(&file, page, scale, &output, password, out),
-        Command::Bench { file, scale, cache_mb } => cmd_bench(&file, scale, cache_mb, password, out),
+        Command::Bench { file, scale, cache_mb, threads } => cmd_bench(&file, scale, cache_mb, threads, password, out),
     }
 }
 
@@ -192,9 +195,57 @@ fn cmd_render(file: &Path, page: usize, scale: f32, output: &Path, password: Opt
     Ok(())
 }
 
-fn cmd_bench(file: &Path, scale: f32, cache_mb: usize, password: Option<&str>, out: &mut impl Write) -> Result<()> {
+/// Record each page's display list on this thread and rasterize them on `threads`
+/// threads, keeping at most one page queued per thread like the viewer. Returns
+/// each page's time from being recorded to being rasterized.
+fn bench_parallel(doc: &Doc, page_count: usize, scale: f32, threads: usize) -> Result<Vec<f64>> {
+    use std::sync::mpsc;
+    let (tasks, queue) = mpsc::sync_channel::<(bookmark_core::RenderPlan, Instant)>(0);
+    let queue = std::sync::Mutex::new(queue);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<f64>> {
+                    let cancel = bookmark_core::RenderCancel::new()?;
+                    let mut times = Vec::new();
+                    loop {
+                        let Ok((plan, recorded)) = queue.lock().unwrap().recv() else { return Ok(times) };
+                        plan.render(&cancel)?;
+                        times.push(recorded.elapsed().as_secs_f64() * 1e3);
+                    }
+                })
+            })
+            .collect();
+        for page in 0..page_count {
+            let started = Instant::now();
+            let plan = doc.render_plan(page, scale, 0)?;
+            if tasks.send((plan, started)).is_err() {
+                break;
+            }
+        }
+        drop(tasks);
+        let mut times = Vec::with_capacity(page_count);
+        for worker in workers {
+            times.extend(worker.join().expect("render thread panicked")?);
+        }
+        Ok(times)
+    })
+}
+
+fn cmd_bench(
+    file: &Path,
+    scale: f32,
+    cache_mb: usize,
+    threads: usize,
+    password: Option<&str>,
+    out: &mut impl Write,
+) -> Result<()> {
     if cache_mb > 0 {
-        bookmark_core::set_thread_cache_limit(cache_mb << 20);
+        if threads > 1 {
+            bookmark_core::set_shared_cache_limit(cache_mb << 20);
+        } else {
+            bookmark_core::set_thread_cache_limit(cache_mb << 20);
+        }
     }
     let open_started = Instant::now();
     let doc = Doc::open_with_password(file, password)?;
@@ -204,12 +255,18 @@ fn cmd_bench(file: &Path, scale: f32, cache_mb: usize, password: Option<&str>, o
         bail!("{} has no pages", file.display());
     }
 
-    let mut page_times_ms: Vec<f64> = (0..page_count)
-        .map(|page| {
-            let started = Instant::now();
-            doc.render(page, scale).map(|_| started.elapsed().as_secs_f64() * 1e3)
-        })
-        .collect::<Result<_>>()?;
+    let started = Instant::now();
+    let mut page_times_ms = if threads > 1 {
+        bench_parallel(&doc, page_count, scale, threads)?
+    } else {
+        (0..page_count)
+            .map(|page| {
+                let started = Instant::now();
+                doc.render(page, scale).map(|_| started.elapsed().as_secs_f64() * 1e3)
+            })
+            .collect::<Result<_>>()?
+    };
+    let wall_ms = started.elapsed().as_secs_f64() * 1e3;
     page_times_ms.sort_by(f64::total_cmp);
 
     let total_ms: f64 = page_times_ms.iter().sum();
@@ -217,6 +274,11 @@ fn cmd_bench(file: &Path, scale: f32, cache_mb: usize, password: Option<&str>, o
     writeln!(out, "pages        {page_count}")?;
     writeln!(out, "open+sizes   {open_ms:.1} ms")?;
     writeln!(out, "render total {total_ms:.0} ms  (scale {scale}, cache {cache_mb} MB)")?;
+    writeln!(
+        out,
+        "wall         {wall_ms:.0} ms on {threads} thread(s), {:.1} pages/s",
+        page_count as f64 / (wall_ms / 1e3)
+    )?;
     writeln!(
         out,
         "per page     mean {:.1}  p50 {:.1}  p95 {:.1}  max {:.1} ms",

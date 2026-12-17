@@ -1811,8 +1811,7 @@ dependencies = [
 [[package]]
 name = "mupdf-sys"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c20755e9694e43da4ce8ee2e0211d63883cccd68d314ea4d518c031efee7d8e"
+source = "git+https://github.com/thekaharis/mupdf-rs?rev=35d0d2e97c8a069bc68a06a5465a7476da23be68#35d0d2e97c8a069bc68a06a5465a7476da23be68"
 dependencies = [
  "bindgen",
  "cc",

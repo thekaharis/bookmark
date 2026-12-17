@@ -13,7 +13,10 @@ This downloads the latest release from GitHub, verifies its SHA-256 checksum, an
 ## Build
 
 Needs Rust (stable) and a C toolchain (Xcode Command Line Tools on macOS). MuPDF is
-compiled from source by the `mupdf-sys` crate on first build (a few minutes).
+compiled from source by the `mupdf-sys` crate on first build (a few minutes). That crate
+comes from a [fork](https://github.com/thekaharis/mupdf-rs/tree/bookmark-0.8.0) with one
+build-time patch (parallel JPEG 2000 decoding), so the first build also fetches it and
+MuPDF's sources from GitHub.
 
 ```bash
 cargo build --release

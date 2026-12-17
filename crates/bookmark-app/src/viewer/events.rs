@@ -79,8 +79,8 @@ impl Viewer {
                 // Smoothed render cost of the active document; slow documents prefetch further.
                 self.render_ms = if self.render_ms == 0.0 { render_ms } else { 0.7 * self.render_ms + 0.3 * render_ms };
                 // Pages render in parallel, so a result can arrive after the view moved on
-                // (a superseded zoom, or a half-size page that is visible again). Don't let
-                // it replace a texture; the wanted render is on its way.
+                // (a superseded zoom or window size). Don't let it replace a texture; the
+                // wanted render is on its way.
                 if !self.wanted_jobs.contains(&job) && self.textures.contains_key(&job.page) {
                     return;
                 }
