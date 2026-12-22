@@ -13,7 +13,7 @@ This downloads the latest release from GitHub, verifies its SHA-256 checksum, an
 - **macOS:** `Bookmark.app` in `/Applications`, without triggering Gatekeeper quarantine.
 - **Linux:** `bookmark` and `bm` in `~/.local/bin`, plus an app menu entry and icons in `~/.local/share` (set `BOOKMARK_INSTALL_DIR` to use another prefix). Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or later), Vulkan or OpenGL ES graphics, and Wayland or X11. File dialogs use xdg-desktop-portal, printing uses CUPS (`lp`).
 
-To make Bookmark the default PDF reader on Linux: `xdg-mime default io.github.thekaharis.bookmark.desktop application/pdf`.
+If you never chose a default PDF reader, Linux may start opening PDFs in Bookmark once it is installed. To choose it explicitly (or another app, by its `.desktop` name): `xdg-mime default io.github.thekaharis.bookmark.desktop application/pdf`.
 
 ## Build
 
