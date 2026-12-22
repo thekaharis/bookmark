@@ -28,7 +28,7 @@ impl Prefs {
         let mut changed = false;
 
         group(ui, p, "Theme", |rows| {
-            rows.row("Appearance", Some("System follows macOS"), |ui| {
+            rows.row("Appearance", Some(if cfg!(target_os = "macos") { "System follows macOS" } else { "System follows the desktop" }), |ui| {
                 let appearance = &mut cfg.settings.appearance;
                 let mut mode = appearance.mode;
                 segmented(ui, &mut mode, &[(Mode::System, "System"), (Mode::Light, "Light"), (Mode::Dark, "Dark")], 240.0);
@@ -94,7 +94,7 @@ impl Prefs {
         group(ui, p, "Text", |rows| {
             rows.row("Font", Some("Any installed font, or a path to a font file"), |ui| {
                 let font_setting = &cfg.settings.appearance.font;
-                let label = if font_setting.is_empty() { "SF Mono (default)".to_owned() } else { font_setting.clone() };
+                let label = if font_setting.is_empty() { if cfg!(target_os = "macos") { "SF Mono (default)" } else { "Hack (default)" }.to_owned() } else { font_setting.clone() };
                 if dropdown(ui, p, &label, self.fonts_open).clicked() {
                     self.fonts_open = !self.fonts_open;
                     fonts::scan_in_background(ui.ctx());

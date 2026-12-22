@@ -476,6 +476,29 @@ mod tests {
         assert_eq!(got, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
+    /// The layout `cargo xtask bundle` produces on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extracts_linux_tarball_and_finds_binary() {
+        let root = std::env::temp_dir().join(format!("bookmark-tar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let name = "Bookmark-0.3.1-linux-x86_64";
+        let exe = root.join(name).join("bin/bookmark");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"fake-elf").unwrap();
+        let archive = root.join(format!("{name}.tar.gz"));
+        let status = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&root).arg(name).status().unwrap();
+        assert!(status.success(), "tar failed");
+
+        let extract = root.join("extract");
+        fs::create_dir_all(&extract).unwrap();
+        extract_archive(&archive, &extract).unwrap();
+        let payload = find_payload(&extract, &InstallTarget::Binary(PathBuf::from("/home/me/.local/bin/bookmark"))).unwrap();
+        assert_eq!(payload, extract.join(name).join("bin/bookmark"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn extracts_macos_zip_and_finds_bundle() {

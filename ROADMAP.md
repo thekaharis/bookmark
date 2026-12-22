@@ -102,7 +102,7 @@ crates/
 - Explicitly *not* a cryptographic signature.
 
 ### M6: Packaging
-- macOS `.app` bundle + file association for `.pdf`, then Linux/Windows builds (all supported by MuPDF and eframe).
+- macOS `.app` bundle + file association for `.pdf` and a Linux build (done), then Windows (supported by MuPDF and eframe).
 - CI: `cargo test`, clippy, and a `bm bench` run against a fixed corpus with memory/speed budgets that fail the build on regression.
 - Upstream a store-limit API to `mupdf-rs` and drop the `transmute` in `bookmark-core/src/cache.rs`.
 

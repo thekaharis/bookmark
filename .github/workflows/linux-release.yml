@@ -1,0 +1,68 @@
+# Builds the Linux archive for every version tag and attaches it to that tag's release.
+# If the release doesn't exist yet it is created as a draft, to be checked and published by hand.
+name: Linux release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    # The oldest supported runner: its glibc (2.35) sets the oldest distro the binary runs on.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build
+        run: cargo xtask bundle
+      - name: Check the archive
+        run: |
+          mkdir prefix
+          BOOKMARK_ARCHIVE="$(echo target/release/Bookmark-*-linux-x86_64.tar.gz)" BOOKMARK_INSTALL_DIR=prefix ./install.sh
+          prefix/bin/bm --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-archive
+          path: target/release/Bookmark-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test
+        run: cargo test --workspace --locked
+
+  release:
+    needs: [archive, test]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-archive
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --prerelease --title "$TAG" --notes ""
+          gh release upload "$TAG" Bookmark-*-linux-x86_64.tar.gz --clobber

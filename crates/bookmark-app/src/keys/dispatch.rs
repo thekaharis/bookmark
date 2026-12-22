@@ -61,7 +61,11 @@ impl Keys {
                 let (key, physical_key, repeat, modifiers) = match *event {
                     Event::Key { key, physical_key, pressed: true, repeat, modifiers } => (key, physical_key, repeat, modifiers),
                     // Platforms convert ⌘C into `Event::Copy`; outside text boxes treat it as the ⌘C chord.
-                    Event::Copy if !typing && self.pending.is_none() => (Key::C, None, false, Modifiers::COMMAND),
+                    // Elsewhere ^C and ^X arrive as Copy and Cut too, also as the second key of `^Q ^C`.
+                    Event::Copy if !typing && (self.pending.is_none() || !cfg!(target_os = "macos")) => {
+                        (Key::C, None, false, Modifiers::COMMAND)
+                    }
+                    Event::Cut if !typing && !cfg!(target_os = "macos") => (Key::X, None, false, Modifiers::COMMAND),
                     _ => continue,
                 };
                 let matches_key = |target: Key| key == target || physical_key == Some(target);
@@ -308,12 +312,13 @@ pub fn help_ui(ui: &mut Ui, palette: &Palette) {
                     widgets::section_heading(ui, palette, &group_heading(group));
                     ui.add_space(4.0);
                     egui::Grid::new(("help", col_idx, group_idx)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                        for (info, seqs) in COMMANDS.iter().zip(&map.bindings).filter(|(i, s)| i.group == group && !s.is_empty()) {
+                        let in_group = COMMANDS.iter().filter(|info| info.group == group);
+                        for (info, seqs) in in_group.map(|info| (info, map.shown(info.cmd))).filter(|(_, s)| !s.is_empty()) {
                             key_cap(ui, palette, &seqs[0].label());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(RichText::new(info.label).color(palette.text));
-                                let alternates = seqs[1..].iter().map(super::Seq::label).collect::<Vec<_>>().join("  ");
+                                let alternates = seqs[1..].iter().map(|seq| seq.label()).collect::<Vec<_>>().join("  ");
                                 if !alternates.is_empty() {
                                     ui.label(RichText::new(alternates).font(theme::mono(10.5)).color(palette.faint));
                                 }
@@ -380,6 +385,36 @@ mod tests {
         assert_eq!(press(&mut k, &ctx, Key::F, ctrl()), vec![Cmd::NextPage]);
     }
 
+    /// egui-winit turns Ctrl+X and Ctrl+C into clipboard events off macOS.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn clipboard_events_still_run_wordstar_keys() {
+        let (ctx, mut k) = (Context::default(), Keys::default());
+        let send = |k: &mut Keys, event| {
+            ctx.begin_pass(RawInput { events: vec![event], ..Default::default() });
+            let out = k.process(&ctx, false, false);
+            ctx.end_pass().textures_delta.clear();
+            out
+        };
+        assert_eq!(send(&mut k, Event::Cut), vec![Cmd::LineDown]);
+        assert_eq!(send(&mut k, Event::Copy), vec![Cmd::ScreenDown]);
+        assert!(press(&mut k, &ctx, Key::Q, ctrl()).is_empty());
+        assert_eq!(send(&mut k, Event::Copy), vec![Cmd::End]);
+        assert!(press(&mut k, &ctx, Key::Q, ctrl()).is_empty());
+        assert_eq!(send(&mut k, Event::Cut), vec![Cmd::NextSection]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn hints_leave_out_cmd_chords_that_ctrl_shadows() {
+        let map = Keymap::default();
+        let labels = |cmd| map.shown(cmd).iter().map(|s| s.label()).collect::<Vec<_>>();
+        assert_eq!(labels(Cmd::Open), ["^K O"], "^O is a prefix");
+        assert_eq!(labels(Cmd::Undo), ["^U"], "^Z scrolls");
+        assert_eq!(labels(Cmd::ToggleSidebar), ["^O B", "^B"]);
+        assert_eq!(Chord::new(Key::E, ctrl()), Seq::parse("ctrl+e").unwrap().first, "recording a shortcut");
+    }
+
     #[test]
     fn prefix_with_or_without_ctrl() {
         let (ctx, mut k) = (Context::default(), Keys::default());
@@ -438,7 +473,8 @@ mod tests {
         assert_eq!(seq, Seq::parse("^K ^S").unwrap(), "modifiers on the second key don't matter");
         assert_eq!(seq.label(), "^K S");
         assert_eq!(Seq::parse("⌘⇧O").unwrap(), Seq::parse("cmd+shift+o").unwrap());
-        assert_eq!(Seq::parse("cmd+shift+o").unwrap().label(), "⌘⇧O");
+        let expected = if cfg!(target_os = "macos") { "⌘⇧O" } else { "^⇧O" };
+        assert_eq!(Seq::parse("cmd+shift+o").unwrap().label(), expected);
         assert_eq!(Seq::parse("cmd++").unwrap().first.key, Key::Plus);
         assert_eq!(Seq::parse("ctrl+q 0-9").unwrap().then, Some(Then::Digit));
         assert!(Seq::parse("ctrl+q a b").is_err());

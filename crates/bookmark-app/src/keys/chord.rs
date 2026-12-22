@@ -33,10 +33,11 @@ impl Chord {
         let is_mac = cfg!(target_os = "macos");
         Self {
             key,
-            ctrl: mods.ctrl && (is_mac || !mods.command),
+            // Elsewhere egui sets both flags for the one Ctrl key.
+            ctrl: mods.ctrl || (!is_mac && mods.command),
             alt: mods.alt,
             shift: mods.shift,
-            cmd: mods.command && (is_mac || !mods.ctrl),
+            cmd: is_mac && mods.command,
         }
     }
 
@@ -52,10 +53,16 @@ impl Chord {
         }
     }
 
-    /// Human-readable symbol notation: `^E`, `⌘⇧O`, `⇧Space`, `↑`.
+    /// Human-readable symbol notation: `^E`, `⌘⇧O`, `⇧Space`, `↑`. Off macOS `cmd` is
+    /// the Ctrl key, so it reads `^` (and most fonts there have no `⌘` or `⌥`).
     pub fn label(&self) -> String {
+        let symbols = if cfg!(target_os = "macos") {
+            [(self.ctrl, "^"), (self.alt, "⌥"), (self.cmd, "⌘"), (self.shift, "⇧")]
+        } else {
+            [(self.ctrl || self.cmd, "^"), (self.alt, "Alt+"), (false, ""), (self.shift, "⇧")]
+        };
         let mut out = String::new();
-        for (active, symbol) in [(self.ctrl, "^"), (self.alt, "⌥"), (self.cmd, "⌘"), (self.shift, "⇧")] {
+        for (active, symbol) in symbols {
             if active {
                 out.push_str(symbol);
             }

@@ -3,6 +3,7 @@
 //! ```text
 //! cargo xtask icons    # render assets/brand/icon-light*.svg → Bookmark.icns + icon-256.png
 //! cargo xtask bundle   # release build → target/release/Bookmark.app (macOS)
+//!                      #   or target/release/Bookmark-<version>-linux-<arch>.tar.gz (Linux)
 //! ```
 
 use std::fs;
@@ -30,6 +31,7 @@ fn main() -> Result<()> {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
     match std::env::args().nth(1).as_deref() {
         Some("icons") => generate_icons(&workspace_root),
+        Some("bundle") if cfg!(target_os = "linux") => build_linux_tarball(&workspace_root),
         Some("bundle") => build_macos_bundle(&workspace_root),
         _ => bail!("usage: cargo xtask <icons|bundle>"),
     }
@@ -47,21 +49,33 @@ fn load_svg(workspace_root: &Path, relative_path: &str) -> Result<usvg::Tree> {
     Ok(usvg::Tree::from_data(&bytes, &usvg::Options::default())?)
 }
 
-fn generate_icons(workspace_root: &Path) -> Result<()> {
-    let full_master = load_svg(workspace_root, LOGO_SVG)?;
-    let small_masters = SMALL_LOGO_MASTERS
-        .iter()
-        .map(|&(px, rel)| Ok((px, load_svg(workspace_root, rel)?)))
-        .collect::<Result<Vec<_>>>()?;
+/// The logo masters, parsed.
+struct Logo {
+    full: usvg::Tree,
+    small: Vec<(u32, usvg::Tree)>,
+}
 
-    // Pick the small pixel-aligned master when rendering at its native size or 2x.
-    let master_for = |size_px: u32| {
-        small_masters
+impl Logo {
+    fn load(workspace_root: &Path) -> Result<Self> {
+        let small = SMALL_LOGO_MASTERS
+            .iter()
+            .map(|&(px, rel)| Ok((px, load_svg(workspace_root, rel)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { full: load_svg(workspace_root, LOGO_SVG)?, small })
+    }
+
+    /// Pick the small pixel-aligned master when rendering at its native size or 2x.
+    fn master_for(&self, size_px: u32) -> &usvg::Tree {
+        self.small
             .iter()
             .rev()
             .find(|(px, _)| size_px == *px || size_px == px * 2)
-            .map_or(&full_master, |(_, tree)| tree)
-    };
+            .map_or(&self.full, |(_, tree)| tree)
+    }
+}
+
+fn generate_icons(workspace_root: &Path) -> Result<()> {
+    let logo = Logo::load(workspace_root)?;
 
     // macOS iconset: every standard size at 1x and 2x.
     let iconset_dir = workspace_root.join("target/icons/Bookmark.iconset");
@@ -70,9 +84,9 @@ fn generate_icons(workspace_root: &Path) -> Result<()> {
     }
     fs::create_dir_all(&iconset_dir)?;
     for base_px in [16u32, 32, 128, 256, 512] {
-        render_svg_to_png(master_for(base_px), base_px, &iconset_dir.join(format!("icon_{base_px}x{base_px}.png")))?;
+        render_svg_to_png(logo.master_for(base_px), base_px, &iconset_dir.join(format!("icon_{base_px}x{base_px}.png")))?;
         render_svg_to_png(
-            master_for(base_px * 2),
+            logo.master_for(base_px * 2),
             base_px * 2,
             &iconset_dir.join(format!("icon_{base_px}x{base_px}@2x.png")),
         )?;
@@ -84,12 +98,83 @@ fn generate_icons(workspace_root: &Path) -> Result<()> {
 
     // Embedded PNG for the window/Dock icon when running outside the `.app` bundle.
     let png_256 = workspace_root.join("assets/brand/icon-256.png");
-    render_svg_to_png(&full_master, 256, &png_256)?;
+    render_svg_to_png(&logo.full, 256, &png_256)?;
 
     println!("wrote {}", icns_path.display());
     println!("wrote {}", png_256.display());
     Ok(())
 }
+
+fn cargo_build_release(workspace_root: &Path, packages: &[&str]) -> Result<()> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(workspace_root).args(["build", "--release", "--locked"]);
+    for package in packages {
+        cmd.args(["-p", package]);
+    }
+    ensure!(cmd.status()?.success(), "cargo build failed");
+    Ok(())
+}
+
+/// A tarball laid out like an install prefix (`bin/`, `share/`), which `install.sh` copies
+/// into `~/.local`. The in-app updater looks for this file name and for `bookmark` inside.
+fn build_linux_tarball(workspace_root: &Path) -> Result<()> {
+    cargo_build_release(workspace_root, &["bookmark-app", "bookmark-cli"])?;
+
+    let release_dir = workspace_root.join("target/release");
+    let name = format!("{APP_NAME}-{}-linux-{}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH);
+    let stage = release_dir.join(&name);
+    if stage.exists() {
+        fs::remove_dir_all(&stage)?;
+    }
+
+    let bin_dir = stage.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    for binary in [BINARY_NAME, "bm"] {
+        fs::copy(release_dir.join(binary), bin_dir.join(binary)).with_context(|| format!("copying {binary}"))?;
+    }
+
+    let applications_dir = stage.join("share/applications");
+    fs::create_dir_all(&applications_dir)?;
+    fs::write(applications_dir.join(format!("{BUNDLE_ID}.desktop")), DESKTOP_ENTRY)?;
+
+    let logo = Logo::load(workspace_root)?;
+    for size_px in [16u32, 32, 48, 64, 128, 256, 512] {
+        let icon_dir = stage.join(format!("share/icons/hicolor/{size_px}x{size_px}/apps"));
+        fs::create_dir_all(&icon_dir)?;
+        render_svg_to_png(logo.master_for(size_px), size_px, &icon_dir.join(format!("{BUNDLE_ID}.png")))?;
+    }
+
+    let archive = release_dir.join(format!("{name}.tar.gz"));
+    let status = Command::new("tar")
+        .args(["--owner=0", "--group=0", "-czf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&release_dir)
+        .arg(&name)
+        .status()?;
+    ensure!(status.success(), "tar failed");
+
+    println!("built {}", archive.display());
+    Ok(())
+}
+
+/// `install.sh` replaces `bookmark` in `Exec` with the full path. The file is named after
+/// the window's app ID (`APP_ID` in bookmark-app), which is how Wayland finds the icon.
+const DESKTOP_ENTRY: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Bookmark
+GenericName=PDF Reader
+Comment=Read, annotate and rearrange PDF documents
+Exec=bookmark %F
+Icon=io.github.thekaharis.bookmark
+Terminal=false
+Categories=Office;Viewer;
+Keywords=pdf;reader;annotate;merge;split;
+MimeType=application/pdf;
+StartupWMClass=io.github.thekaharis.bookmark
+";
 
 fn build_macos_bundle(workspace_root: &Path) -> Result<()> {
     ensure!(cfg!(target_os = "macos"), ".app bundles are macOS only");
@@ -99,12 +184,7 @@ fn build_macos_bundle(workspace_root: &Path) -> Result<()> {
         generate_icons(workspace_root)?;
     }
 
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(workspace_root)
-        .args(["build", "--release", "-p", "bookmark-app"])
-        .status()?;
-    ensure!(status.success(), "cargo build failed");
+    cargo_build_release(workspace_root, &["bookmark-app"])?;
 
     let app_dir: PathBuf = workspace_root.join(format!("target/release/{APP_NAME}.app"));
     if app_dir.exists() {

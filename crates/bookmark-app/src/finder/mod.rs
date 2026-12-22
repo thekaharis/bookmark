@@ -93,6 +93,8 @@ impl Candidate {
     }
 }
 
+/// How the `COMMAND` modifier is written in key hints.
+const CMD_SYMBOL: &str = if cfg!(target_os = "macos") { "⌘" } else { "^" };
 const QUICK_OPEN_KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 const ROW_H: f32 = 46.0;
 const LIST_H: f32 = 380.0;
@@ -405,7 +407,7 @@ impl Finder {
         let candidate = &self.candidates[self.ranked[row_idx]];
         let quick_label = Some(row_idx - self.first_visible)
             .filter(|&slot| slot < QUICK_OPEN_KEYS.len())
-            .map(|slot| format!("⌘{}", slot + 1));
+            .map(|slot| format!("{CMD_SYMBOL}{}", slot + 1));
 
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::CLICK);
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -486,11 +488,15 @@ impl Finder {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(6.0);
-            let browse_key = crate::keys::quick(Cmd::Open).or_else(|| crate::keys::quick(Cmd::Browse)).unwrap_or_default();
+            let quick_keys = format!("{CMD_SYMBOL}1–9");
+            // Prefixes are off in here, so Open's own chord works even where one shadows it.
+            let map = crate::keys::keymap();
+            let mut browse_seqs = map.seqs(Cmd::Open).iter().chain(map.seqs(Cmd::Browse));
+            let browse_key = browse_seqs.find(|seq| seq.then.is_none()).map(|seq| seq.label()).unwrap_or_default();
             let hints: &[(&str, &str)] = &[
                 ("↑↓", "select"),
                 ("↵", "open"),
-                ("⌘1–9", "quick open"),
+                (&quick_keys, "quick open"),
                 ("tab", "recent / all"),
                 (&browse_key, "browse"),
             ];

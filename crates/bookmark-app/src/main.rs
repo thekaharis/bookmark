@@ -26,6 +26,9 @@ mod worker;
 
 use eframe::egui;
 
+/// Same as the macOS bundle ID and the Linux `.desktop` file name (see `xtask`).
+const APP_ID: &str = "io.github.thekaharis.bookmark";
+
 #[global_allocator]
 static ALLOC: bookmark_core::bigalloc::PoolAllocator = bookmark_core::bigalloc::PoolAllocator;
 
@@ -43,6 +46,8 @@ fn main() -> eframe::Result {
         .unwrap_or([1280.0, 820.0]);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Bookmark")
+        // Wayland and X11 desktops match this to the .desktop file for the icon and name.
+        .with_app_id(APP_ID)
         .with_inner_size(size)
         .with_min_inner_size([560.0, 400.0])
         .with_drag_and_drop(true);

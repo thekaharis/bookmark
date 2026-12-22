@@ -699,10 +699,10 @@ fn draw_save_strip(ui: &mut Ui, p: &Palette, state: EditState) -> Option<Sidebar
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        if ui.add_enabled_ui(state.can_undo, |ui| icon_button(ui, Icon::Undo, "Undo  ^U · ⌘Z")).inner.clicked() {
+        if ui.add_enabled_ui(state.can_undo, |ui| icon_button(ui, Icon::Undo, &format!("Undo  {}", hint(Cmd::Undo)))).inner.clicked() {
             action = Some(SidebarAction::Edit(Edit::Undo));
         }
-        if ui.add_enabled_ui(state.can_redo, |ui| icon_button(ui, Icon::Redo, "Redo  ⌘⇧Z")).inner.clicked() {
+        if ui.add_enabled_ui(state.can_redo, |ui| icon_button(ui, Icon::Redo, &format!("Redo  {}", hint(Cmd::Redo)))).inner.clicked() {
             action = Some(SidebarAction::Edit(Edit::Redo));
         }
         ui.add_space(8.0);
@@ -713,7 +713,7 @@ fn draw_save_strip(ui: &mut Ui, p: &Palette, state: EditState) -> Option<Sidebar
         ui.label(RichText::new(label).font(theme::mono(12.0)).color(text_color));
         if state.dirty {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::small_button(ui, "Save", true).on_hover_text("^K S · ⌘S").clicked() {
+                if widgets::small_button(ui, "Save", true).on_hover_text(hint(Cmd::Save)).clicked() {
                     action = Some(SidebarAction::Edit(Edit::Save));
                 }
             });

@@ -2,17 +2,22 @@
 
 A small, fast, low-memory PDF reader written in Rust on top of MuPDF.
 
-## Install (macOS, Apple Silicon)
+## Install (macOS on Apple Silicon, Linux on x86_64)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/thekaharis/bookmark/main/install.sh | sh
 ```
 
-This downloads the latest release from GitHub, verifies its SHA-256 checksum, and installs `Bookmark.app` into `/Applications` without triggering macOS Gatekeeper quarantine.
+This downloads the latest release from GitHub, verifies its SHA-256 checksum, and installs it:
+
+- **macOS:** `Bookmark.app` in `/Applications`, without triggering Gatekeeper quarantine.
+- **Linux:** `bookmark` and `bm` in `~/.local/bin`, plus an app menu entry and icons in `~/.local/share` (set `BOOKMARK_INSTALL_DIR` to use another prefix). Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or later), Vulkan or OpenGL ES graphics, and Wayland or X11. File dialogs use xdg-desktop-portal, printing uses CUPS (`lp`).
+
+To make Bookmark the default PDF reader on Linux: `xdg-mime default io.github.thekaharis.bookmark.desktop application/pdf`.
 
 ## Build
 
-Needs Rust (stable) and a C toolchain (Xcode Command Line Tools on macOS). MuPDF is
+Needs Rust (stable) and a C toolchain (Xcode Command Line Tools on macOS; a C/C++ compiler, make, pkg-config and libclang on Linux). MuPDF is
 compiled from source by the `mupdf-sys` crate on first build (a few minutes). That crate
 comes from a [fork](https://github.com/thekaharis/mupdf-rs/tree/bookmark-0.8.0) with one
 build-time patch (parallel JPEG 2000 decoding), so the first build also fetches it and
@@ -22,10 +27,11 @@ MuPDF's sources from GitHub.
 cargo build --release
 ```
 
-macOS app bundle (with the icon from `assets/brand/icon-light.svg`):
+App bundle on macOS, install archive on Linux (with the icon from `assets/brand/icon-light.svg`):
 
 ```bash
-cargo xtask bundle     # → target/release/Bookmark.app
+cargo xtask bundle     # → target/release/Bookmark.app or Bookmark-<version>-linux-x86_64.tar.gz
+BOOKMARK_ARCHIVE=target/release/Bookmark-<version>-linux-x86_64.tar.gz ./install.sh   # Linux: install that archive
 python3 assets/brand/logo.py   # redraw the logo SVGs (pixel grids live in that script)
 cargo xtask icons      # re-render Bookmark.icns + icon-256.png after changing the logo
 ```
@@ -83,7 +89,7 @@ Bookmark also opens PDFs from Finder: double-click one, use *Open With*, or drop
 
 Bookmark remembers recently opened files, the page you were on, and your markers in `~/Library/Application Support/Bookmark/recent.tsv` (set `BOOKMARK_DATA_DIR` to use another folder). Reopening a file picks up where you left off.
 
-On Windows and Linux, Ctrl+X/C/V are taken by the clipboard before Bookmark sees them; use the arrow and PgUp/PgDn alternatives there.
+On Windows and Linux, Ctrl is also the ⌘ key, and the WordStar meaning wins where both exist: Ctrl+F turns the page, Ctrl+Z and Ctrl+C scroll, Ctrl+O opens the onscreen menu. Use the `^K`, `^Q` and `^O` forms there (`^K O` open, `^K S` save, `^K C` copy, `^Q F` search, `^U` undo), or rebind them in Preferences; the shortcut sheet (`^J`) lists only what works. In text boxes and the finder, Ctrl+X/C/V are the clipboard.
 
 ### Preferences, themes and shortcuts
 
@@ -102,7 +108,7 @@ Files are only written when you change something in Preferences, and writing kee
 
 A theme needs only a name, `appearance = "light"` or `"dark"`, and whatever colours you want to set: anything left out is derived from its background, text and accent, so three colours make a complete theme. The six built-in themes (Bookmark Light and Dark, Paper, Mist, Ink, Ember) live in [`assets/themes`](assets/themes) and make good starting points. *Recolour pages* turns white paper and black ink into the theme's paper and ink colours while keeping hues, so diagrams stay readable at night.
 
-The default font is SF Mono from macOS (falling back to Menlo, then the built-in Hack); any installed family or a font file can be chosen instead. Symbols a chosen font lacks, such as ⌘ ⌥ ⇧ in the shortcut hints, come from SF Mono and Apple Symbols.
+The default font is SF Mono from macOS (falling back to Menlo, then the built-in Hack, which is the default elsewhere); any installed family or a font file can be chosen instead. Symbols a chosen font lacks, such as ⌘ ⌥ ⇧ in the shortcut hints, come from SF Mono and Apple Symbols.
 
 See [ROADMAP.md](ROADMAP.md) for architecture, measurements and plans.
 

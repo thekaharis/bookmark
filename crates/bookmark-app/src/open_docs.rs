@@ -16,6 +16,7 @@ static QUEUE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 /// Queue paths to open and wake the UI.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn push(paths: impl IntoIterator<Item = PathBuf>) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).extend(paths);
     if let Some(ctx) = CTX.get() {

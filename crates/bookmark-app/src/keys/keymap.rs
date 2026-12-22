@@ -60,6 +60,18 @@ impl Keymap {
         &self.bindings[cmd.index()]
     }
 
+    /// The shortcuts of `cmd` worth showing. Off macOS `cmd+o` and `ctrl+o` are the same
+    /// keys and the Ctrl one wins, so the `cmd` one is left out where both exist.
+    pub fn shown(&self, cmd: Cmd) -> Vec<&Seq> {
+        let shadowed = |seq: &Seq| {
+            let as_ctrl = Chord { ctrl: true, cmd: false, ..seq.first };
+            !cfg!(target_os = "macos")
+                && seq.first.cmd
+                && self.bindings.iter().flatten().any(|other| other.first == as_ctrl)
+        };
+        self.seqs(cmd).iter().filter(|seq| !shadowed(seq)).collect()
+    }
+
     pub fn is_default(&self, cmd: Cmd) -> bool {
         self.seqs(cmd) == DEFAULT_KEYMAP.seqs(cmd)
     }
@@ -171,19 +183,19 @@ fn keys_template() -> String {
 
 /// All shortcuts bound to `cmd`, separated by `·`, for tooltips.
 pub fn hint(cmd: Cmd) -> String {
-    keymap().seqs(cmd).iter().map(Seq::label).collect::<Vec<_>>().join("  ·  ")
+    keymap().shown(cmd).iter().map(|seq| seq.label()).collect::<Vec<_>>().join("  ·  ")
 }
 
 /// Primary shortcut of `cmd` (e.g. for help text).
 pub fn primary(cmd: Cmd) -> Option<String> {
-    keymap().seqs(cmd).first().map(Seq::label)
+    keymap().shown(cmd).first().map(|seq| seq.label())
 }
 
 /// Handiest shortcut for running text ("⌘O to open"): prefers a single ⌘-chord if available.
 pub fn quick(cmd: Cmd) -> Option<String> {
     let map = keymap();
-    let seqs = map.seqs(cmd);
-    seqs.iter().find(|s| s.then.is_none() && s.first.cmd).or(seqs.first()).map(Seq::label)
+    let seqs = map.shown(cmd);
+    seqs.iter().find(|s| s.then.is_none() && s.first.cmd).or(seqs.first()).map(|seq| seq.label())
 }
 
 /// Consume and return `true` if any single-chord shortcut for `cmd` was pressed this frame.
